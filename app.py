@@ -457,15 +457,238 @@ async def index():
             go("settings")
             raise RuntimeError("Cần đăng nhập Telegram trước (tab Cài đặt).")
 
-    async def do_scan():
+    # ---------------------------------------------------------------- quét theo phạm vi
+    DAY_OPTIONS = {7: "7 ngày", 30: "30 ngày", 90: "90 ngày", 365: "1 năm", 0: "Toàn bộ lịch sử"}
+
+    def saved_scope() -> dict:
+        try:
+            return json.loads(core.meta_get(S.con, "scan_scope", "{}") or "{}")
+        except ValueError:
+            return {}
+
+    async def get_topics(refresh: bool = False) -> list[dict]:
+        cached = None
+        if not refresh:
+            try:
+                cached = json.loads(core.meta_get(S.con, "topics_cache", "null") or "null")
+            except ValueError:
+                cached = None
+            groups = {str(g) for g in S.cfg.get("groups") or []}
+            if cached is not None and {str(t["group_id"]) for t in cached} != groups:
+                cached = None                       # đã đổi danh sách group -> lấy lại
+        if cached:
+            return cached
+        rows = await tg().group_topics(progress)
+        core.meta_set(S.con, "topics_cache", json.dumps(rows, ensure_ascii=False))
+        return rows
+
+    def scan_targets(topics: list[dict]) -> list[dict]:
+        amap = core.alias_map(S.cfg)
+        status = core.scan_status(S.con)
+        out = []
+        for t in topics:
+            if core.is_skipped(S.cfg, t["topic"]) or t["topic_id"] == core.GENERAL_TOPIC_ID:
+                continue
+            key = core.topic_key(t["group_id"], t["topic_id"])
+            st = status.get(key) or {}
+            out.append({**t, "key": key, "artist": core.resolve_artist(amap, t["topic"]),
+                        "scanned_at": st.get("scanned_at"), "full": st.get("full", False), "tracks": st.get("tracks", 0)})
+        return out
+
+    def scope_label(sc: dict) -> str:
+        keys = sc.get("keys")
+        what = "tất cả topic" if not keys else f"{len(sc.get('artists') or [])} nghệ sĩ · {len(keys)} topic"
+        return f"{what} · {DAY_OPTIONS.get(sc.get('days', 0), 'toàn bộ')}"
+
+    async def do_scan(only: set[str] | None = None, days: int | None = None):
         async def job():
             await need_login()
             if not S.cfg.get("groups"):
                 go("sources")
                 raise RuntimeError("Chưa chọn group nào để quét (tab Nguồn & nghệ sĩ).")
-            await tg().scan(S.con, progress)
+            S.cancel = asyncio.Event()
+            await tg().scan(S.con, progress, only=only, days=days or None, cancel=S.cancel)
         await guard("Quét Telegram", job)
         await do_compare()
+
+    async def scan_last_scope():
+        sc = saved_scope()
+        if not sc:
+            await open_scan_dialog()
+            return
+        await do_scan(set(sc["keys"]) if sc.get("keys") else None, sc.get("days") or None)
+
+    async def scan_artist(artist: str):
+        topics = None
+
+        async def load():
+            nonlocal topics
+            await need_login()
+            topics = await get_topics()
+        await guard("Tải danh sách topic", load)
+        if topics is None:
+            return
+        keys = {t["key"] for t in scan_targets(topics) if t["artist"] == artist}
+        if not keys:
+            await open_scan_dialog([artist])
+            return
+        await do_scan(keys, saved_scope().get("days", 90) or None)
+
+    async def open_scan_dialog(preset_artists: list[str] | None = None):
+        if S.busy:
+            ui.notify("Đang có tác vụ khác chạy, đợi xong đã nhé.", type="warning")
+            return
+        if not S.cfg.get("groups"):
+            go("sources")
+            ui.notify("Chọn group cần theo dõi trước.", type="warning")
+            return
+        topics = None
+
+        async def load(refresh=False):
+            nonlocal topics
+            await need_login()
+            topics = await get_topics(refresh)
+        await guard("Tải danh sách topic", load)
+        if topics is None:
+            return
+        items = scan_targets(topics)
+        sc = saved_scope()
+        all_keys = {i["key"] for i in items}
+        if preset_artists:
+            sel = {i["key"] for i in items if i["artist"] in preset_artists}
+        elif sc.get("keys"):
+            sel = set(sc["keys"]) & all_keys
+        else:
+            sel = set(all_keys)
+        state = {"mode": "artist", "q": ""}
+
+        def artists() -> list[dict]:
+            agg: dict[str, dict] = {}
+            for it in items:
+                a = agg.setdefault(it["artist"], {"name": it["artist"], "keys": [], "groups": set(), "tracks": 0,
+                                                  "never": 0, "partial": 0, "last": None})
+                a["keys"].append(it["key"])
+                a["groups"].add(it["group"])
+                a["tracks"] += it["tracks"]
+                if not it["scanned_at"]:
+                    a["never"] += 1
+                elif not it["full"]:
+                    a["partial"] += 1
+                if it["scanned_at"] and (a["last"] is None or it["scanned_at"] > a["last"]):
+                    a["last"] = it["scanned_at"]
+            return sorted(agg.values(), key=lambda a: a["name"].lower())
+
+        def status_badge(never: bool, partial: bool, last: str | None):
+            if never:
+                ui.badge("chưa quét", color="orange").props("outline")
+            elif partial:
+                ui.badge("chưa đủ lịch sử", color="info").props("outline").tooltip(f"Quét lần cuối {last}")
+            else:
+                ui.label(f"quét {last[5:16] if last else ''}").classes("muted").style("font-size:12px")
+
+        with ui.dialog().props("maximized=false") as dlg, card("w-[760px] max-w-full q-pa-lg"):
+            with ui.row().classes("w-full items-center justify-between no-wrap"):
+                with ui.column().classes("gap-0"):
+                    ui.label("Quét Telegram").classes("sec-title").style("font-size:18px")
+                    ui.label("Chọn nghệ sĩ hoặc channel cần quét – càng ít càng nhanh.").classes("h-sub")
+                ui.button(icon="refresh", on_click=lambda: refresh_topics()).props("flat round").tooltip(
+                    "Lấy lại danh sách topic từ Telegram")
+            with ui.row().classes("w-full items-center gap-3 q-mt-md"):
+                mode = ui.toggle({"artist": "Theo nghệ sĩ", "topic": "Theo channel / topic"}, value="artist").props(
+                    "no-caps rounded unelevated toggle-color=primary dense")
+                q = ui.input(placeholder="Tìm…").props("outlined dense clearable debounce=200").classes("w-56")
+                with q.add_slot("prepend"):
+                    ui.icon("search")
+            with ui.row().classes("w-full gap-1 q-mt-sm"):
+                ui.button("Chọn tất cả đang hiện", on_click=lambda: bulk(True)).props("flat dense no-caps size=sm")
+                ui.button("Bỏ chọn đang hiện", on_click=lambda: bulk(False)).props("flat dense no-caps size=sm")
+                ui.button("Chọn mục chưa quét", on_click=lambda: pick_unscanned()).props("flat dense no-caps size=sm")
+            with ui.scroll_area().classes("w-full q-mt-xs").style("height:min(380px, calc(100vh - 420px));min-height:160px;border:1px solid var(--border);border-radius:12px"):
+                list_box = ui.column().classes("w-full gap-0 q-px-sm")
+            with ui.row().classes("w-full items-center gap-3 q-mt-md"):
+                days = ui.select(DAY_OPTIONS, value=sc.get("days", 90), label="Lấy bài đăng trong").props(
+                    "outlined dense options-dense").classes("w-48")
+                ui.label("Chỉ giới hạn lịch sử cũ – bài mới kể từ lần quét trước luôn lấy đủ. "
+                         "Chọn khoảng dài hơn sau này sẽ quét bổ sung phần còn thiếu.").classes("h-sub").style("flex:1")
+            with ui.row().classes("w-full items-center q-mt-md"):
+                summary = ui.label("").classes("text-weight-medium")
+                ui.space()
+                ui.button("Huỷ", on_click=lambda: dlg.submit(None)).props("flat no-caps")
+                go_btn = ui.button("Quét", icon="cloud_sync", on_click=lambda: dlg.submit(True)).props("unelevated no-caps")
+
+        def visible_rows():
+            qq = (q.value or "").lower().strip()
+            if state["mode"] == "artist":
+                return [a for a in artists() if not qq or qq in a["name"].lower()]
+            return [i for i in items if not qq or qq in i["topic"].lower() or qq in i["artist"].lower()
+                    or qq in i["group"].lower()]
+
+        def update_summary():
+            sel_artists = {i["artist"] for i in items if i["key"] in sel}
+            summary.text = f"Đã chọn {len(sel_artists)} nghệ sĩ · {len(sel)}/{len(items)} topic"
+            go_btn.set_enabled(bool(sel))
+
+        def toggle_keys(keys, value):
+            (sel.update if value else sel.difference_update)(keys)
+            update_summary()
+
+        def render():
+            list_box.clear()
+            rows = visible_rows()
+            with list_box:
+                if not rows:
+                    ui.label("Không có mục nào.").classes("muted q-pa-md")
+                for r in rows[:1500]:
+                    with ui.row().classes("w-full items-center no-wrap q-py-xs").style("border-bottom:1px solid var(--border)"):
+                        if state["mode"] == "artist":
+                            ui.checkbox(value=all(k in sel for k in r["keys"]),
+                                        on_change=lambda e, ks=r["keys"]: toggle_keys(ks, e.value))
+                            with ui.column().classes("gap-0").style("flex:1;min-width:0"):
+                                ui.label(r["name"]).classes("text-weight-medium ellipsis")
+                                ui.label(f"{len(r['keys'])} topic · {len(r['groups'])} group · {r['tracks']} bài đã biết").classes(
+                                    "muted").style("font-size:12px")
+                            status_badge(r["never"] > 0, r["partial"] > 0, r["last"])
+                        else:
+                            ui.checkbox(value=r["key"] in sel, on_change=lambda e, k=r["key"]: toggle_keys([k], e.value))
+                            with ui.column().classes("gap-0").style("flex:1;min-width:0"):
+                                ui.label(r["topic"]).classes("text-weight-medium ellipsis")
+                                ui.label(f"{r['group']} → {r['artist']} · {r['tracks']} bài đã biết").classes(
+                                    "muted ellipsis").style("font-size:12px")
+                            status_badge(not r["scanned_at"], not r["full"], r["scanned_at"])
+            update_summary()
+
+        def bulk(value: bool):
+            for r in visible_rows():
+                toggle_keys(r["keys"] if state["mode"] == "artist" else [r["key"]], value)
+            render()
+
+        def pick_unscanned():
+            sel.clear()
+            sel.update(i["key"] for i in items if not i["scanned_at"])
+            render()
+            if not sel:
+                ui.notify("Mọi topic đều đã được quét.", type="info")
+
+        async def refresh_topics():
+            nonlocal items
+            await guard("Tải danh sách topic", lambda: load(True))
+            items = scan_targets(topics or [])
+            all_keys.update(i["key"] for i in items)
+            render()
+
+        mode.on_value_change(lambda e: (state.update(mode=e.value), render()))
+        q.on_value_change(lambda _: render())
+        render()
+        ok = await dlg
+        dlg.delete()
+        if not ok or not sel:
+            return
+        chosen_days = int(days.value or 0)
+        everything = sel >= all_keys
+        sel_artists = sorted({i["artist"] for i in items if i["key"] in sel})
+        core.meta_set(S.con, "scan_scope", json.dumps(
+            {"keys": [] if everything else sorted(sel), "artists": sel_artists, "days": chosen_days}, ensure_ascii=False))
+        await do_scan(None if everything else set(sel), chosen_days or None)
 
     async def do_download(items: list[dict]):
         # dùng đúng dict trong bộ nhớ (hàng chọn từ trình duyệt chỉ là bản sao)
@@ -523,7 +746,7 @@ async def index():
         ui.notify(f"Đã bỏ qua {len(res)} bài – sẽ không hiện lại.", type="info")
 
     async def do_sync():
-        await do_scan()
+        await open_scan_dialog()
 
     # ================================================================ panels
     with ui.tab_panels(value="home", animated=False).classes("w-full bg-transparent").props("keep-alive") as panels:
@@ -545,9 +768,13 @@ async def index():
                         with ui.column().classes("gap-1"):
                             ui.label("Tổng quan").classes("h-title")
                             ui.label("Quét các group Telegram, so với thư viện trong máy và tải bài còn thiếu.").classes("h-sub")
-                        with ui.row().classes("gap-2"):
+                        with ui.row().classes("gap-2 items-center"):
                             ui.button("Đối chiếu lại", icon="compare_arrows", on_click=do_compare).props("outline no-caps")
-                            ui.button("Đồng bộ ngay", icon="sync", on_click=do_sync).props("unelevated no-caps size=md")
+                            sc = saved_scope()
+                            if sc:
+                                ui.button("Quét như lần trước", icon="replay", on_click=scan_last_scope).props(
+                                    "outline no-caps").tooltip("Phạm vi: " + scope_label(sc))
+                            ui.button("Quét Telegram…", icon="cloud_sync", on_click=do_sync).props("unelevated no-caps size=md")
 
                     steps = [
                         ("Nhập API Telegram", creds, "settings"),
@@ -628,7 +855,7 @@ async def index():
                         ui.label("Bài mới").classes("h-title")
                         summary = ui.label("").classes("h-sub")
                     with ui.row().classes("gap-2"):
-                        ui.button("Quét Telegram", icon="cloud_sync", on_click=do_scan).props("outline no-caps")
+                        ui.button("Quét Telegram…", icon="cloud_sync", on_click=open_scan_dialog).props("outline no-caps")
                         ui.button("Đối chiếu lại", icon="compare_arrows", on_click=do_compare).props("outline no-caps")
                         dl_all_btn = ui.button("Tải tất cả bài mới", icon="download",
                                                on_click=lambda: do_download([r.as_dict() for r in S.results if r.match.status == "new"])
@@ -644,6 +871,10 @@ async def index():
                             ui.icon("search")
                         f_artist = ui.select(["(Tất cả nghệ sĩ)"], value="(Tất cả nghệ sĩ)", with_input=True).props(
                             "outlined dense options-dense").classes("w-60")
+                        scan_art_btn = ui.button(icon="cloud_sync", on_click=lambda: scan_artist(f_artist.value)).props(
+                            "flat round color=primary")
+                        scan_art_btn.tooltip("Quét Telegram chỉ cho nghệ sĩ này")
+                        scan_art_btn.set_visibility(False)
                         f_lossless = ui.switch("Chỉ lossless")
                         shown_lbl = ui.label("").classes("muted q-ml-auto").style("font-size:13px")
 
@@ -729,6 +960,7 @@ async def index():
 
         for el in (f_status, f_artist, f_search, f_lossless):
             el.on_value_change(lambda _: render_table())
+        f_artist.on_value_change(lambda e: scan_art_btn.set_visibility(bool(e.value) and e.value != "(Tất cả nghệ sĩ)"))
 
         # ============================================================ SOURCES
         with ui.tab_panel("sources").classes("q-pa-none"):
@@ -862,6 +1094,7 @@ async def index():
             async def job():
                 await need_login()
                 rows = await tg().group_topics(progress)
+                core.meta_set(S.con, "topics_cache", json.dumps(rows, ensure_ascii=False))
                 amap = core.alias_map(S.cfg)
                 sug = core.suggest_artists([r["topic"] for r in rows])
                 # cụm nào đã có topic được đặt tên trước đó -> dùng tên đó cho cả cụm
