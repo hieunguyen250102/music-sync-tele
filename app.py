@@ -44,10 +44,12 @@ def tg() -> core.Telegram:
     return S.tg
 
 
-def progress(msg: str, frac: float | None = None) -> None:
+def progress(msg: str, frac: float | None = None, quiet: bool = False) -> None:
     S.msg = msg
     if frac is not None:
         S.frac = frac
+    if quiet:                  # chỉ là trạng thái (tiến độ tải…), không ghi nhật ký
+        return
     S.log_seq += 1
     S.logs.append((S.log_seq, time.strftime("%H:%M:%S ") + msg))
     del S.logs[:-1500]
@@ -461,26 +463,16 @@ async def index():
     DAY_OPTIONS = {7: "7 ngày", 30: "30 ngày", 90: "90 ngày", 365: "1 năm", 0: "Toàn bộ lịch sử"}
 
     def saved_scope() -> dict:
-        try:
-            return json.loads(core.meta_get(S.con, "scan_scope", "{}") or "{}")
-        except ValueError:
-            return {}
+        return core.saved_scope(S.con)
 
     async def get_topics(refresh: bool = False) -> list[dict]:
-        cached = None
+        """Danh sách topic: lấy từ cache (bảng topics), chỉ hỏi Telegram khi chưa có / đổi group / bấm làm mới."""
         if not refresh:
-            try:
-                cached = json.loads(core.meta_get(S.con, "topics_cache", "null") or "null")
-            except ValueError:
-                cached = None
-            groups = {str(g) for g in S.cfg.get("groups") or []}
-            if cached is not None and {str(t["group_id"]) for t in cached} != groups:
-                cached = None                       # đã đổi danh sách group -> lấy lại
-        if cached:
-            return cached
-        rows = await tg().group_topics(progress)
-        core.meta_set(S.con, "topics_cache", json.dumps(rows, ensure_ascii=False))
-        return rows
+            cached = core.cached_topics(S.cfg, S.con)
+            if cached and len({t["group_id"] for t in cached}) == len(S.cfg.get("groups") or []):
+                return cached
+        await tg().group_topics(progress, S.con)
+        return core.cached_topics(S.cfg, S.con)
 
     def scan_targets(topics: list[dict]) -> list[dict]:
         amap = core.alias_map(S.cfg)
@@ -500,7 +492,7 @@ async def index():
         what = "tất cả topic" if not keys else f"{len(sc.get('artists') or [])} nghệ sĩ · {len(keys)} topic"
         return f"{what} · {DAY_OPTIONS.get(sc.get('days', 0), 'toàn bộ')}"
 
-    async def do_scan(only: set[str] | None = None, days: int | None = None):
+    async def do_scan(only: set[str] | None = None, days: int | None = None, label: str = "Quét Telegram"):
         async def job():
             await need_login()
             if not S.cfg.get("groups"):
@@ -508,7 +500,7 @@ async def index():
                 raise RuntimeError("Chưa chọn group nào để quét (tab Nguồn & nghệ sĩ).")
             S.cancel = asyncio.Event()
             await tg().scan(S.con, progress, only=only, days=days or None, cancel=S.cancel)
-        await guard("Quét Telegram", job)
+        await guard(label, job)
         await do_compare()
 
     async def scan_last_scope():
@@ -532,7 +524,7 @@ async def index():
         if not keys:
             await open_scan_dialog([artist])
             return
-        await do_scan(keys, saved_scope().get("days", 90) or None)
+        await do_scan(keys, saved_scope().get("days", 90) or None, f"Quét Telegram · {artist}")
 
     async def open_scan_dialog(preset_artists: list[str] | None = None):
         if S.busy:
@@ -839,11 +831,11 @@ async def index():
                                         f_artist.set_value(n)
                                         go("tracks")
                                     ui.chip(f"{name} · {len(lst)}", icon="person", on_click=open_artist).props("outline clickable")
-                    elif not S.results and core.counts(S.con).get("new", 0) == 0 and has_groups:
+                    elif not S.results and cnt.get("new", 0) == 0 and has_groups:
                         with card("w-full q-mt-lg"):
                             with ui.column().classes("empty items-center w-full"):
                                 ui.icon("cloud_sync", size="48px").classes("muted")
-                                ui.label("Chưa có dữ liệu – bấm “Đồng bộ ngay” để quét Telegram lần đầu.").classes("muted")
+                                ui.label("Chưa có dữ liệu – bấm “Quét Telegram…” để quét lần đầu.").classes("muted")
 
                 dashboard()
 
@@ -899,8 +891,10 @@ async def index():
                         {"name": "date", "label": "Ngày đăng", "field": "date", "sortable": True},
                         {"name": "actions", "label": "", "field": "id"},
                     ]
+                    # Phân trang phía server: chỉ gửi trang đang xem (gửi cả nghìn dòng mỗi lần bấm phát/tải rất chậm)
                     table = ui.table(rows=[], columns=columns, row_key="id", selection="multiple",
-                                     pagination={"rowsPerPage": 50, "sortBy": None}).classes("w-full q-mt-sm").props(
+                                     pagination={"rowsPerPage": 50, "page": 1, "sortBy": None, "descending": False,
+                                                 "rowsNumber": 0}).classes("w-full q-mt-sm").props(
                         "flat dense separator=horizontal rows-per-page-label='Dòng mỗi trang' "
                         "no-data-label='Không có bài nào' :rows-per-page-options='[25,50,100,200]'")
                     table.add_slot("body-cell-status", STATUS_SLOT)
@@ -919,24 +913,72 @@ async def index():
             table.update()
             on_select()
 
+        def select_all_view():
+            table.selected = [{"id": d["id"], "size_mb": d["size_mb"]} for d in view]   # đủ để tải / bỏ qua
+            table.update()
+            on_select()
 
         def on_select(_=None):
             n = len(table.selected)
             selbar.set_visibility(n > 0)
             mb = sum(r.get("size_mb", 0) for r in table.selected)
-            sel_lbl.text = f"Đã chọn {n} bài · {mb:,.0f} MB"
+            sel_lbl.text = f"Đã chọn {n} bài · {mb:,.0f} MB".replace(",", ".")
+            sel_all.set_visibility(0 < n < len(view))
+            sel_all.text = f"Chọn cả {len(view):,} bài đang lọc".replace(",", ".")
+
+        with selbar:
+            sel_all = ui.button("", on_click=select_all_view).props("flat dense no-caps color=white").classes("q-ml-sm")
+            sel_all.move(selbar, 2)
 
         table.on_select(on_select)
         table.on("dl", lambda e: do_download([S.by_id[e.args["id"]].as_dict()] if e.args["id"] in S.by_id else []))
         table.on("ignore", lambda e: do_ignore([e.args]))
         table.on("play", lambda e: play(e.args["id"]))
 
-        def render_table():
+        view: list[dict] = []            # các dòng đang lọc (mọi trang), đúng thứ tự hiển thị
+        SORT = {"status": lambda d: {"new": 0, "maybe": 1, "have": 2}.get(d["status"], 3),
+                "title": lambda d: d["file_name"].lower(), "fmt": lambda d: d["ext"],
+                "size_mb": lambda d: d["size_mb"], "date": lambda d: d["date"]}
+
+        def sort_view():
+            p = table.pagination
+            if p.get("sortBy") in SORT:
+                view.sort(key=SORT[p["sortBy"]], reverse=bool(p.get("descending")))
+
+        def send_page():
+            p = table.pagination
+            rpp, page = int(p.get("rowsPerPage") or 0), int(p.get("page") or 1)
+            chunk = view if rpp == 0 else view[(page - 1) * rpp: page * rpp]
+            # bản sao: NiceGUI chỉ gửi khi khác bản trước
+            table.update_rows([{**d, "playing": d["id"] == player["id"]} for d in chunk], clear_selection=False)
+
+        def set_page(page: int | None = None):
+            p = dict(table.pagination)
+            rpp = int(p.get("rowsPerPage") or 0)
+            last = max(1, -(-len(view) // rpp)) if rpp else 1
+            p.update(rowsNumber=len(view), page=min(max(1, page or p.get("page") or 1), last))
+            table.pagination = p
+            send_page()
+
+        def on_request(e):
+            p = e.args["pagination"]
+            old = table.pagination
+            table.pagination = {**old, **p}
+            if (p.get("sortBy"), p.get("descending")) != (old.get("sortBy"), old.get("descending")):
+                if p.get("sortBy"):
+                    sort_view()
+                else:
+                    render_table()           # bỏ sắp xếp -> về thứ tự mặc định
+                    return
+            set_page()
+        table.on("request", on_request, ["pagination"])
+
+        def render_table(reset_page: bool = False):
             st = f_status.value
             art = f_artist.value
             q = (f_search.value or "").lower().strip()
             ll = f_lossless.value
-            rows = []
+            view.clear()
             for r in S.results:
                 d = r.as_dict()
                 if st != "all" and d["status"] != st and not (d.get("dl") and st == "new"):
@@ -947,20 +989,24 @@ async def index():
                     continue
                 if q and q not in d["file_name"].lower() and q not in d["local"].lower() and q not in d["artist"].lower():
                     continue
-                rows.append({**d, "playing": d["id"] == player["id"]})   # bản sao: NiceGUI chỉ gửi khi khác bản trước
-            table.update_rows(rows)
+                view.append(d)
+            sort_view()
+            set_page(1 if reset_page else None)
+            keep = {d["id"] for d in view}
+            if any(r["id"] not in keep for r in table.selected):   # bỏ chọn bài không còn trong danh sách
+                table.selected = [r for r in table.selected if r["id"] in keep]
             on_select()
+            scan_art_btn.set_visibility(bool(art and art != "(Tất cả nghệ sĩ)"))
             c = stats()
             f_status.set_options({"new": f"Mới · {c['new']}", "maybe": f"Cần xem lại · {c['maybe']}",
                                   "have": f"Đã có · {c['have']}", "all": "Tất cả"}, value=st)
-            shown_lbl.text = f"Hiện {len(rows):,} bài".replace(",", ".")
+            shown_lbl.text = f"Hiện {len(view):,} bài".replace(",", ".")
             summary.text = (f"{c['new']} bài mới (~{c['new_gb']:.2f} GB) · {c['maybe']} cần xem lại · {c['have']} đã có"
                             if S.results else "Chưa đối chiếu – bấm “Quét Telegram” hoặc “Đối chiếu lại”.")
             dl_all_btn.set_enabled(c["new"] > 0)
 
         for el in (f_status, f_artist, f_search, f_lossless):
-            el.on_value_change(lambda _: render_table())
-        f_artist.on_value_change(lambda e: scan_art_btn.set_visibility(bool(e.value) and e.value != "(Tất cả nghệ sĩ)"))
+            el.on_value_change(lambda _: render_table(reset_page=True))
 
         # ============================================================ SOURCES
         with ui.tab_panel("sources").classes("q-pa-none"):
@@ -1093,8 +1139,7 @@ async def index():
         async def load_topics():
             async def job():
                 await need_login()
-                rows = await tg().group_topics(progress)
-                core.meta_set(S.con, "topics_cache", json.dumps(rows, ensure_ascii=False))
+                rows = await tg().group_topics(progress, S.con)
                 amap = core.alias_map(S.cfg)
                 sug = core.suggest_artists([r["topic"] for r in rows])
                 # cụm nào đã có topic được đặt tên trước đó -> dùng tên đó cho cả cụm
@@ -1393,7 +1438,14 @@ async def index():
                 sanitize=False)
 
     def mark_playing():
-        table.update_rows([{**r, "playing": r["id"] == player["id"]} for r in table.rows], clear_selection=False)
+        ids = [d["id"] for d in view]
+        rpp = int(table.pagination.get("rowsPerPage") or 0)
+        if player["id"] in ids and rpp:          # bài kế tiếp nằm ở trang khác -> lật trang theo
+            page = ids.index(player["id"]) // rpp + 1
+            if page != table.pagination.get("page"):
+                set_page(page)
+                return
+        send_page()
 
     def play(row_id: str, src: str = "tg", keep: bool = False):
         r = S.by_id.get(row_id)
@@ -1432,7 +1484,7 @@ async def index():
     p_src.on_value_change(on_src_change)
 
     def neighbour(delta: int) -> str | None:
-        ids = [r["id"] for r in table.rows]
+        ids = [d["id"] for d in view]
         if not ids:
             return None
         i = ids.index(player["id"]) if player["id"] in ids else (-1 if delta > 0 else len(ids))
@@ -1515,8 +1567,7 @@ async def index():
             last_lbl.text = (f"Quét Telegram: {ls or 'chưa'}\nĐối chiếu: {lc or 'chưa'}")
         if seen["dl_ver"] != S.dl_ver:
             seen["dl_ver"] = S.dl_ver
-            table.update_rows([{**r, "dl": S.by_id[r["id"]].as_dict().get("dl", "")} if r["id"] in S.by_id else r
-                               for r in table.rows], clear_selection=False)
+            send_page()                      # chỉ gửi lại trang đang xem
 
     ui.timer(0.4, tick)
     go("home" if core.credentials_ok(S.cfg) else "settings")
