@@ -13,9 +13,12 @@ from urllib.parse import quote
 
 from fastapi import Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from nicegui import app, run, ui
+from nicegui import app, background_tasks, run, ui
 
 import core
+import library
+import library_ui
+import ui_theme as T
 
 # ============================================================================ state (1 người dùng, dùng chung)
 S = SimpleNamespace(
@@ -35,7 +38,7 @@ S = SimpleNamespace(
     dl_queue=[], dl_running=False,
 )
 NAV = [("home", "Tổng quan", "space_dashboard"), ("tracks", "Bài mới", "library_music"),
-       ("sources", "Nguồn & nghệ sĩ", "hub"), ("settings", "Cài đặt", "tune")]
+       ("library", "Dọn thư viện", "auto_fix_high"), ("sources", "Nguồn & nghệ sĩ", "hub"), ("settings", "Cài đặt", "tune")]
 
 
 def tg() -> core.Telegram:
@@ -48,6 +51,11 @@ def progress(msg: str, frac: float | None = None) -> None:
     S.msg = msg
     if frac is not None:
         S.frac = frac
+    now = time.time()
+    # dòng tiến độ dày đặc (vd "Đối chiếu 250/57411") chỉ ghi vào nhật ký mỗi 2 giây; thông báo khác ghi đủ
+    if frac is not None and 0 < frac < 1 and now - getattr(S, "_last_frac_log", 0) < 2:
+        return
+    S._last_frac_log = now if frac is not None and 0 < frac < 1 else 0
     S.log_seq += 1
     S.logs.append((S.log_seq, time.strftime("%H:%M:%S ") + msg))
     del S.logs[:-1500]
@@ -85,6 +93,25 @@ async def reset_tg() -> None:
 
 
 app.on_shutdown(reset_tg)
+
+
+async def compare_bg() -> None:
+    """Đối chiếu nền khi mở app – không gắn với trang nào, nên tải lại trang cũng không làm nó bị huỷ."""
+    if S.busy or S.results or not core.counts(S.con).get("new", 0):
+        return
+    S.busy, S.task, S.frac, S.ok, S.cancel = True, "Đối chiếu với thư viện", 0.0, True, None
+    progress("▶ Đối chiếu với thư viện")
+    try:
+        set_results(await run.io_bound(core.compute, S.cfg, S.con, progress))
+    except Exception as e:  # noqa: BLE001
+        S.ok = False
+        progress(f"✖ {e}")
+    finally:
+        S.busy = False
+        S.finished_at = time.time()
+
+
+app.on_startup(lambda: background_tasks.create(compare_bg(), name="compare_bg"))
 
 
 # ============================================================================ nghe thử: stream có hỗ trợ tua (HTTP Range)
@@ -156,160 +183,78 @@ async def preview_local(path: str):
     # chỉ phát file nằm trong thư viện đã quét hoặc file app đã tải (không mở file tuỳ ý)
     known = S.con.execute("SELECT 1 FROM local_files WHERE path=? UNION SELECT 1 FROM tracks WHERE local_path=?",
                           (path, path)).fetchone()
+    if not known:
+        try:
+            known = S.con.execute("SELECT 1 FROM lib_ops WHERE new_path=? AND undone=0", (path,)).fetchone()
+        except Exception:  # noqa: BLE001
+            known = None
     if not known or not os.path.isfile(path):
         return Response("Không tìm thấy file", status_code=404)
     return FileResponse(path, media_type=core.MIME.get(Path(path).suffix.lower(), "application/octet-stream"))
 
-CSS = """
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<style>
-:root{--bg:#f5f6fa;--card:#fff;--muted:#6b7280;--border:#e6e8ef;--soft:#eef0ff}
-body.body--dark{--bg:#0d0f14;--card:#161922;--muted:#9aa3b2;--border:#252a36;--soft:#1e2240}
-body{background:var(--bg);font-family:Inter,system-ui,-apple-system,sans-serif;font-feature-settings:"cv11"}
-.nicegui-content{padding:0}
-.page{width:100%;max-width:1400px;margin:0 auto;padding:24px 28px 120px}
-.nav-item .q-focus-helper{display:none}
-.q-page-sticky{z-index:3000}
-.card{background:var(--card)!important;border:1px solid var(--border);border-radius:16px;box-shadow:none!important}
-.muted{color:var(--muted)}
-.h-title{font-size:22px;font-weight:700;letter-spacing:-.01em}
-.h-sub{font-size:13px;color:var(--muted)}
-.sec-title{font-size:15px;font-weight:600}
-.tile{cursor:pointer;transition:transform .15s ease, box-shadow .15s ease;padding:18px 20px}
-.tile:hover{transform:translateY(-2px);box-shadow:0 8px 24px rgba(17,24,39,.08)!important}
-.tile .num{font-size:28px;font-weight:700;line-height:1.1}
-.tile .lbl{font-size:13px;color:var(--muted)}
-.tile .ico{width:42px;height:42px;border-radius:12px;display:flex;align-items:center;justify-content:center}
-.app-header{background:var(--card)!important;color:inherit!important;border-bottom:1px solid var(--border)}
-.app-drawer{background:var(--card)!important;border-right:1px solid var(--border)}
-.nav-item{border-radius:10px;margin:2px 10px;min-height:42px;color:inherit}
-.nav-item.active{background:var(--soft);color:#5b5bd6;font-weight:600}
-.nav-item.active .q-icon{color:#5b5bd6}
-.q-table__card{background:var(--card)!important;box-shadow:none!important}
-.q-table thead th{font-weight:600;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.03em}
-.q-table tbody td{font-size:13px}
-.q-table tbody tr:hover{background:var(--soft)}
-.selbar{position:sticky;top:64px;z-index:5;background:#5b5bd6;color:#fff;border-radius:12px;padding:8px 14px}
-.taskpanel{width:400px;max-width:calc(100vw - 32px)}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.step-dot{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:600;font-size:13px}
-.empty{padding:56px 16px;text-align:center}
-.folder-row{border:1px solid var(--border);border-radius:10px;padding:6px 6px 6px 12px}
-.ms-bar{position:fixed;left:0;right:0;bottom:0;z-index:2500;background:var(--card);border-top:1px solid var(--border);
-        box-shadow:0 -8px 28px rgba(17,24,39,.10);padding:10px 18px;display:none}
-@media(min-width:900px){.ms-bar{left:236px}}
-body.ms-playing .ms-bar{display:block}
-body.ms-playing .taskpanel{margin-bottom:118px}
-body.ms-playing .page{padding-bottom:230px}
-.ms-audio{width:100%;height:38px}
-.ms-cover{width:48px;height:48px;border-radius:12px;flex:none;display:flex;align-items:center;justify-content:center;
-          color:#fff;background:linear-gradient(135deg,#5b5bd6,#a855f7)}
-.ms-err{color:#ef4444;font-size:12px}
-.ms-keys{font-size:11px;color:var(--muted)}
-.ms-keys kbd{border:1px solid var(--border);border-bottom-width:2px;border-radius:4px;padding:0 4px;font-family:inherit;font-size:10px}
-.q-table tbody tr.ms-row-playing td{background:var(--soft)}
-</style>
-<script>
-window.msPlayer = {
-  active: false,
-  el() { return document.querySelector('audio.ms-audio'); },
-  show(on) {
-    document.body.classList.toggle('ms-playing', on); this.active = on;
-    const a = this.el(); if (!on && a) { a.pause(); a.removeAttribute('src'); a.load(); }
-  },
-  load(src, keep) {
-    const a = this.el(); if (!a) return;
-    const t = keep ? a.currentTime : 0;
-    document.querySelectorAll('.ms-err').forEach(x => x.textContent = '');
-    a.src = src;
-    if (t > 0) a.addEventListener('loadedmetadata', () => { a.currentTime = Math.min(t, Math.max(0, (a.duration || t) - 1)); }, {once: true});
-    this.show(true);
-    a.play().catch(() => {});
-  },
-  toggle() { const a = this.el(); if (a) { a.paused ? a.play() : a.pause(); } },
-  seekPct(p) { const a = this.el(); if (a && isFinite(a.duration)) a.currentTime = a.duration * p; },
-  skip(s) { const a = this.el(); if (a) a.currentTime = Math.max(0, a.currentTime + s); },
-};
-document.addEventListener('error', (e) => {
-  if (e.target && e.target.classList && e.target.classList.contains('ms-audio') && e.target.getAttribute('src'))
-    document.querySelectorAll('.ms-err').forEach(x => x.textContent = 'Không phát được – định dạng trình duyệt không hỗ trợ hoặc lỗi kết nối.');
-}, true);
-document.addEventListener('keydown', (e) => {
-  if (!window.msPlayer.active || e.ctrlKey || e.metaKey || e.altKey) return;
-  const t = e.target;
-  if (t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) return;
-  const k = e.key.toLowerCase();
-  const map = {n: 'next', j: 'next', arrowdown: 'next', p: 'prev', k: 'prev', arrowup: 'prev',
-               d: 'download', x: 'ignore', c: 'compare', escape: 'close'};
-  if (k === ' ') { e.preventDefault(); msPlayer.toggle(); }
-  else if (k === 'arrowright') { e.preventDefault(); msPlayer.skip(15); }
-  else if (k === 'arrowleft') { e.preventDefault(); msPlayer.skip(-15); }
-  else if (k.length === 1 && k >= '1' && k <= '9') { msPlayer.seekPct(+k / 10); }
-  else if (map[k]) { e.preventDefault(); emitEvent('ms_key', map[k]); }
-});
-</script>
-"""
-
 STATUS_SLOT = """
 <q-td :props="props">
   <q-spinner-dots v-if="props.row.dl=='downloading'" color="primary" size="22px"><q-tooltip>Đang tải</q-tooltip></q-spinner-dots>
-  <q-badge v-else-if="props.row.dl=='done'" rounded color="positive" label="Đã tải"/>
-  <q-badge v-else-if="props.row.dl=='error'" rounded color="negative" label="Lỗi"/>
-  <q-badge v-else-if="props.row.dl=='gone'" rounded color="grey" label="Đã xoá"/>
-  <q-badge v-else-if="props.row.dl=='queued'" rounded outline color="primary" label="Chờ tải"/>
-  <q-badge v-else rounded
-     :color="props.value=='new' ? 'positive' : props.value=='maybe' ? 'orange' : 'grey-5'"
-     :label="props.value=='new' ? 'Mới' : props.value=='maybe' ? 'Xem lại' : 'Đã có'"/>
+  <span v-else-if="props.row.dl=='done'" class="pill ok"><q-icon name="check" size="13px"/>Đã tải</span>
+  <span v-else-if="props.row.dl=='error'" class="pill bad">Lỗi tải</span>
+  <span v-else-if="props.row.dl=='gone'" class="pill">Đã xoá</span>
+  <span v-else-if="props.row.dl=='queued'" class="pill brand">Chờ tải</span>
+  <span v-else :class="'pill ' + (props.value=='new' ? 'ok' : props.value=='maybe' ? 'warn' : '')">
+    {{ props.value=='new' ? 'Mới' : props.value=='maybe' ? 'Xem lại' : 'Đã có' }}</span>
 </q-td>"""
+STATUS_HELP = """<div style="font-size:12.5px;line-height:1.6">
+<b>Mới</b>: chưa thấy bài nào giống trong máy.<br>
+<b>Cần xem lại</b>: có file gần giống (khác producer / phiên bản / thời lượng) – nghe so sánh rồi quyết.<br>
+<b>Đã có</b>: khớp với file trong máy – kể cả file bạn <b>đã đổi tên</b> (so theo tên cũ) và
+<b>bản trùng đã chuyển</b> ra thư mục file trùng.<br>
+App tách mỗi tên thành <b>tên bài + producer + bản</b>: cùng bài khác producer = <b>bài khác</b> (Mới, kèm ghi chú
+“trong máy có bản …”); cùng producer khác bản (V2/Fix/Final) = Cần xem lại. Nút <b>AI đọc tên</b> nhờ Gemini đọc
+các tên lộn xộn cho chính xác hơn.<br>
+Bài đã tải bằng app hoặc đã bấm “bỏ qua” sẽ không hiện lại.<br>
+<span class="pill brand">vừa quét</span> = lần đầu thấy ở lần quét Telegram gần nhất.</div>"""
 TITLE_SLOT = """
-<q-td :props="props" style="max-width:520px">
-  <div class="text-weight-medium" style="white-space:normal;word-break:break-word"
-       :class="props.row.playing ? 'text-primary' : ''">
-    <q-icon v-if="props.row.playing" name="graphic_eq" color="primary" size="18px" class="q-mr-xs"/>{{ props.row.file_name }}</div>
-  <div class="muted" style="font-size:12px">
-    <b>{{ props.row.artist }}</b> · {{ props.row.group }} / {{ props.row.topic }}
-    <q-badge v-if="props.row.copies > 1" outline color="primary" class="q-ml-xs" :label="'×' + props.row.copies">
-      <q-tooltip>Có ở {{ props.row.copies }} nơi – đã chọn bản tốt nhất</q-tooltip></q-badge>
+<q-td :props="props" style="max-width:440px">
+  <div class="break" style="font-weight:500" :class="props.row.playing ? 'text-primary' : ''">
+    <q-icon v-if="props.row.playing" name="graphic_eq" color="primary" size="16px" class="q-mr-xs"/>{{ props.row.file_name }}
+    <span v-if="props.row.fresh" class="pill brand q-ml-xs" style="vertical-align:1px">vừa quét</span></div>
+  <div class="muted small q-mt-xs">
+    <span style="font-weight:600">{{ props.row.artist }}</span> · {{ props.row.group }} / {{ props.row.topic }}
+    <span v-if="props.row.copies > 1" class="pill brand q-ml-xs">×{{ props.row.copies }}
+      <q-tooltip>Có ở {{ props.row.copies }} nơi – đã chọn bản tốt nhất</q-tooltip></span>
   </div>
 </q-td>"""
 FMT_SLOT = """
-<q-td :props="props">
-  <q-chip dense square :color="props.row.lossless ? 'teal-1' : 'grey-3'" :text-color="props.row.lossless ? 'teal-9' : 'grey-8'"
-          class="text-weight-bold" style="font-size:11px" :label="(props.row.ext || '?').toUpperCase()"/>
-</q-td>"""
+<q-td :props="props"><span :class="'fmt' + (props.row.lossless ? ' lossless' : '')">{{ (props.row.ext || '?').toUpperCase() }}</span></q-td>"""
 LOCAL_SLOT = """
-<q-td :props="props" style="max-width:360px">
+<q-td :props="props" style="max-width:340px">
   <template v-if="props.row.local">
-    <div style="font-size:12px;white-space:normal;word-break:break-word"><q-icon name="folder" size="14px" class="q-mr-xs muted"/>{{ props.row.local }}
+    <div class="small break"><q-icon name="folder" size="14px" class="q-mr-xs faint"/>{{ props.row.local }}
       <q-tooltip>{{ props.row.local_path }}</q-tooltip></div>
-    <div style="font-size:12px" :class="props.row.status=='have' ? 'text-positive' : 'text-orange-9'">
+    <div class="small" :style="{color: props.row.status=='have' ? 'var(--ok)' : 'var(--warn)'}">
       {{ props.row.reason || ('giống ' + props.row.score + '%') }}</div>
   </template>
-  <span v-else class="muted">—</span>
+  <span v-else class="faint">—</span>
 </q-td>"""
 ACTIONS_SLOT = """
 <q-td :props="props" auto-width>
-  <q-btn flat round dense :icon="props.row.playing ? 'graphic_eq' : 'play_circle'" color="accent"
+  <div class="row no-wrap items-center">
+  <q-btn flat round dense size="sm" :icon="props.row.playing ? 'graphic_eq' : 'play_arrow'" :color="props.row.playing ? 'primary' : ''"
          @click.stop="() => $parent.$emit('play', props.row)"><q-tooltip>Nghe thử</q-tooltip></q-btn>
-  <q-btn flat round dense icon="download" color="primary"
+  <q-btn flat round dense size="sm" icon="download" color="primary"
          :disable="['downloading','done','queued'].includes(props.row.dl)"
          @click.stop="() => $parent.$emit('dl', props.row)"><q-tooltip>Tải bài này</q-tooltip></q-btn>
-  <q-btn flat round dense icon="do_not_disturb_on" color="grey-6" :disable="props.row.dl=='done'"
+  <q-btn flat round dense size="sm" icon="do_not_disturb_on" class="faint" :disable="props.row.dl=='done'"
          @click.stop="() => $parent.$emit('ignore', props.row)"><q-tooltip>Đã có / bỏ qua</q-tooltip></q-btn>
+  </div>
 </q-td>"""
 
 
+TABLE_PROPS = ("flat dense separator=horizontal rows-per-page-label='Dòng mỗi trang' "
+               ":rows-per-page-options='[25,50,100,200]' "
+               ":pagination-label=\"(a, b, n) => a + '–' + b + ' / ' + n.toLocaleString('vi')\"")
+
 # ============================================================================ helpers UI
-def card(classes: str = ""):
-    return ui.card().classes(f"card {classes}")
-
-
-def section_header(title: str, sub: str | None = None):
-    with ui.column().classes("gap-0"):
-        ui.label(title).classes("sec-title")
-        if sub:
-            ui.label(sub).classes("h-sub")
+card, section_header = T.card, T.section_header
 
 
 async def pick_folder(start: str | None) -> str | None:
@@ -358,50 +303,64 @@ async def pick_folder(start: str | None) -> str | None:
 # ============================================================================ page
 @ui.page("/")
 async def index():
-    ui.add_head_html(CSS)
-    ui.colors(primary="#5b5bd6", secondary="#64748b", accent="#a855f7", positive="#10b981",
-              negative="#ef4444", warning="#f59e0b", info="#0ea5e9")
+    T.apply()
     dark = ui.dark_mode(app.storage.general.get("dark"))
     seen = {"ver": -1, "dl_ver": -1, "log": S.log_seq}
-    player = {"id": None, "src": "tg", "sync": False}
+    player = {"id": None, "src": "tg", "sync": False, "ctx": "tracks", "path": None, "queue": [], "alts": []}
 
     # ---------------------------------------------------------------- header + nav
-    with ui.header().classes("app-header items-center px-4 py-2 gap-3"):
+    with ui.header().classes("app-header items-center q-px-md gap-3 no-wrap"):
         ui.button(icon="menu", on_click=lambda: drawer.toggle()).props("flat round dense").classes("lt-md")
-        with ui.row().classes("items-center gap-2 no-wrap"):
-            with ui.element("div").classes("step-dot").style("background:#5b5bd6;color:#fff;border-radius:10px"):
-                ui.icon("graphic_eq", size="18px")
-            ui.label("Music Sync").classes("text-weight-bold").style("font-size:17px")
-            ui.label("Telegram → thư viện").classes("muted gt-xs").style("font-size:13px")
+        with ui.row().classes("items-center gap-3 no-wrap"):
+            with ui.element("div").classes("brand-logo"):
+                ui.icon("graphic_eq", size="19px")
+            with ui.column().classes("gap-0"):
+                ui.label("Music Sync").classes("brand-name").style("line-height:1.1")
+                ui.label("Telegram → thư viện nhạc").classes("faint gt-xs").style("font-size:11.5px")
         ui.space()
-        acct = ui.chip("Đang kiểm tra…", icon="hourglass_empty").props("outline")
+        acct = ui.button("Đang kiểm tra…", icon="hourglass_empty", on_click=lambda: go("settings")).props(
+            "outline no-caps rounded dense").classes("q-px-sm acct").style("font-weight:500;font-size:13px")
+        acct.tooltip("Tài khoản Telegram – bấm để mở Cài đặt")
+
+        DARK_ICON = {None: "brightness_auto", True: "dark_mode", False: "light_mode"}
+        DARK_TIP = {None: "Giao diện: theo hệ thống", True: "Giao diện: tối", False: "Giao diện: sáng"}
 
         def toggle_dark():
             nxt = {None: True, True: False, False: None}[dark.value]
             dark.set_value(nxt)
             app.storage.general["dark"] = nxt
-            dark_btn.props(f"icon={ {None: 'brightness_auto', True: 'dark_mode', False: 'light_mode'}[nxt] }")
+            dark_btn.props(f"icon={DARK_ICON[nxt]}")
+            ui.notify(DARK_TIP[nxt], position="top-right", timeout=1200)
 
-        dark_btn = ui.button(on_click=toggle_dark).props(
-            f"flat round icon={ {None: 'brightness_auto', True: 'dark_mode', False: 'light_mode'}[dark.value] }")
-        dark_btn.tooltip("Giao diện sáng / tối / theo hệ thống")
+        dark_btn = ui.button(on_click=toggle_dark).props(f"flat round icon={DARK_ICON[dark.value]}").classes("muted").props(remove="color")
+        dark_btn.tooltip("Đổi giao diện sáng / tối / theo hệ thống")
 
     nav_items: dict[str, ui.item] = {}
-    nav_badges: dict[str, ui.badge] = {}
-    with ui.left_drawer(value=None, bordered=False).classes("app-drawer q-pt-md").props("width=236 breakpoint=900") as drawer:
-        for key, label, icon in NAV:
-            with ui.item(on_click=lambda k=key: go(k)).classes("nav-item") as it:
-                with ui.item_section().props("avatar").style("min-width:36px"):
-                    ui.icon(icon, size="20px")
-                ui.item_section(label)
-                if key == "tracks":
-                    with ui.item_section().props("side"):
-                        nav_badges[key] = ui.badge("", color="positive").props("rounded")
-            nav_items[key] = it
+    nav_badges: dict[str, ui.label] = {}
+    with ui.left_drawer(value=None, bordered=False).classes("app-drawer q-pt-sm").props("width=240 breakpoint=900") as drawer:
+        for cap, keys in (("Đồng bộ Telegram", ("home", "tracks", "sources")), ("Thư viện", ("library",)),
+                          ("Hệ thống", ("settings",))):
+            ui.label(cap).classes("nav-cap")
+            for key, label, icon in (n for n in NAV if n[0] in keys):
+                with ui.item(on_click=lambda k=key: go(k)).classes("nav-item").on(
+                        "click", js_handler="() => { if (window.innerWidth < 900) "
+                                            "document.querySelector('.q-drawer__backdrop')?.click() }") as it:
+                    with ui.item_section().props("avatar").style("min-width:34px"):
+                        ui.icon(icon)
+                    ui.item_section(label)
+                    if key == "tracks":
+                        with ui.item_section().props("side"):
+                            nav_badges[key] = ui.label("").classes("nav-count")
+                nav_items[key] = it
         ui.space()
-        last_lbl = ui.label("").classes("muted q-px-lg q-pb-md").style("font-size:12px;white-space:pre-line")
+        with ui.element("div").classes("q-mx-md q-mb-md card-flat q-pa-sm"):
+            with ui.row().classes("items-center gap-2 no-wrap"):
+                ui.icon("schedule", size="16px").classes("faint")
+                last_lbl = ui.label("").classes("muted").style("font-size:11.5px;white-space:pre-line;line-height:1.5")
 
     def go(key: str):
+        if key == "home" and panels.value != "home":
+            dashboard.refresh()
         panels.set_value(key)
         for k, it in nav_items.items():
             it.classes(add="active") if k == key else it.classes(remove="active")
@@ -409,7 +368,7 @@ async def index():
     async def refresh_account():
         if not core.credentials_ok(S.cfg):
             acct.text = "Chưa cấu hình Telegram"
-            acct.props("icon=link_off color=warning text-color=white")
+            acct.props("icon=link_off").style("color:var(--warn)")
         else:
             try:
                 ok = await tg().authorized()
@@ -419,10 +378,10 @@ async def index():
             if ok:
                 me = tg().me
                 acct.text = f"{me.first_name or ''} {('@' + me.username) if me.username else ''}".strip()
-                acct.props("icon=verified color=positive text-color=white")
+                acct.props("icon=verified").style("color:var(--ok)")
             else:
                 acct.text = "Chưa đăng nhập"
-                acct.props("icon=login color=orange text-color=white")
+                acct.props("icon=login").style("color:var(--warn)")
         acct.update()
         account_card.refresh()
         dashboard.refresh()
@@ -451,6 +410,57 @@ async def index():
             res = await run.io_bound(core.compute, S.cfg, S.con, progress)
             set_results(res)
         await guard("Đối chiếu với thư viện", job)
+
+    async def ai_read_names(cands: list, ask: bool = True):
+        """Nhờ Gemini đọc tên (tên bài / producer / bản) các bài Telegram rồi đối chiếu lại."""
+        keys = library.gemini_keys(S.cfg)
+        if not keys:
+            ui.notify("Chưa có Gemini API key – thêm ở trang Cài đặt.", type="warning")
+            go("settings")
+            return
+        todo = library.tg_ai_todo(S.con, cands)
+        if not todo:
+            ui.notify("Các bài này AI đã đọc rồi (hoặc tên đã rõ ràng).", type="info")
+            return
+        if ask:
+            cap = 5000
+            mins = max(1, round(min(len(todo), cap) / 50 * 12 / 60))
+            with ui.dialog() as dlg, card("q-pa-lg").style("width:520px;max-width:100%"):
+                ui.label(f"Nhờ AI đọc {T.fmt_int(min(len(todo), cap))} tên bài?").classes("sec-title").style("font-size:18px")
+                ui.label("Gemini tách tên bài (thêm dấu, bỏ rác), producer và bản (V2, Fix, Final…) để nhận ra bài đã có "
+                         "dù tên khác hẳn, và tách bài cùng tên nhưng khác producer.").classes("muted q-mt-xs")
+                with ui.element("div").classes("hint q-mt-md"):
+                    ui.icon("info", size="18px")
+                    ui.label(f"Chỉ gửi tên file, không gửi nhạc. Khoảng {mins} phút với {len(keys)} key. "
+                             "Kết quả được lưu lại – lần sau không gọi lại.")
+                if len(todo) > cap:
+                    with ui.element("div").classes("hint warn q-mt-sm"):
+                        ui.icon("warning", size="18px").style("color:var(--warn)")
+                        ui.label(f"Có {T.fmt_int(len(todo))} tên chưa đọc; lần này làm {T.fmt_int(cap)} tên đầu. Nên lọc "
+                                 "“Cần xem lại” hoặc “Chỉ bài vừa quét” trước cho nhanh.")
+                with ui.row().classes("w-full justify-end gap-2 q-mt-lg"):
+                    T.btn("Huỷ", on_click=lambda: dlg.submit(False), kind="flat")
+                    T.btn("Bắt đầu", "auto_awesome", lambda: dlg.submit(True), kind="primary")
+            ok = await dlg
+            dlg.delete()
+            if not ok:
+                return
+            todo = todo[:cap]
+        before = {r.id: r.match.status for r in S.results}
+
+        async def job():
+            S.cancel = asyncio.Event()
+            err = None
+            try:
+                await run.io_bound(library.tg_ai_fill, S.cfg, S.con, todo, progress, S.cancel)
+            except RuntimeError as e:          # hết quota giữa chừng: vẫn đối chiếu lại với phần đã đọc
+                err = e
+            res = await run.io_bound(core.compute, S.cfg, S.con, progress)
+            set_results(res)
+            moved = sum(1 for r in res if r.id in before and before[r.id] != r.match.status)
+            ui.notify(f"AI đã đọc xong – {T.fmt_int(moved)} bài đổi trạng thái" if not err else str(err),
+                      type="positive" if not err else "warning", multi_line=True)
+        await guard("AI đọc tên bài Telegram", job)
 
     async def need_login():
         if not core.credentials_ok(S.cfg) or not await tg().authorized():
@@ -510,6 +520,19 @@ async def index():
             await tg().scan(S.con, progress, only=only, days=days or None, cancel=S.cancel)
         await guard("Quét Telegram", job)
         await do_compare()
+        fresh = [r for r in S.results if r.fresh and r.match.status != "have"]
+        if fresh and S.cfg.get("ai_after_scan", True) and library.gemini_keys(S.cfg):
+            todo = library.tg_ai_todo(S.con, fresh)
+            if 0 < len(todo) <= 3000:       # quét lớn (lần đầu) thì để người dùng tự chọn phạm vi
+                await ai_read_names(todo, ask=False)
+                fresh = [r for r in S.results if r.fresh and r.match.status != "have"]
+        n_new = sum(1 for r in fresh if r.match.status == "new")
+        if fresh:                       # mở ngay danh sách bài vừa quét được
+            f_fresh.set_value(True)
+            f_status.set_value("new" if n_new else "maybe")
+            go("tracks")
+        ui.notify(f"Lần quét này: {n_new} bài mới, {len(fresh) - n_new} cần xem lại" if fresh
+                  else "Lần quét này không có bài nào mới so với thư viện.", type="positive" if fresh else "info")
 
     async def scan_last_scope():
         sc = saved_scope()
@@ -764,17 +787,13 @@ async def index():
                     dirs = core.music_dirs(S.cfg)
                     has_dirs = bool(dirs) and all(d.exists() for d in dirs)
 
-                    with ui.row().classes("w-full items-end justify-between q-mb-lg"):
-                        with ui.column().classes("gap-1"):
-                            ui.label("Tổng quan").classes("h-title")
-                            ui.label("Quét các group Telegram, so với thư viện trong máy và tải bài còn thiếu.").classes("h-sub")
-                        with ui.row().classes("gap-2 items-center"):
-                            ui.button("Đối chiếu lại", icon="compare_arrows", on_click=do_compare).props("outline no-caps")
-                            sc = saved_scope()
-                            if sc:
-                                ui.button("Quét như lần trước", icon="replay", on_click=scan_last_scope).props(
-                                    "outline no-caps").tooltip("Phạm vi: " + scope_label(sc))
-                            ui.button("Quét Telegram…", icon="cloud_sync", on_click=do_sync).props("unelevated no-caps size=md")
+                    with T.page_header("Tổng quan", "Quét các group Telegram, so với thư viện trong máy và tải bài còn thiếu."):
+                        T.btn("Đối chiếu lại", "compare_arrows", do_compare).tooltip(
+                            "So lại kết quả quét với các file trong máy (không cần mạng)")
+                        sc = saved_scope()
+                        if sc:
+                            T.btn("Quét như lần trước", "replay", scan_last_scope).tooltip("Phạm vi: " + scope_label(sc))
+                        T.btn("Quét Telegram…", "cloud_sync", do_sync, kind="primary")
 
                     steps = [
                         ("Nhập API Telegram", creds, "settings"),
@@ -782,31 +801,40 @@ async def index():
                         ("Chọn thư mục nhạc trong máy", has_dirs, "settings"),
                         ("Chọn group cần theo dõi", has_groups, "sources"),
                     ]
-                    if not all(s[1] for s in steps):
+                    if not all(s_[1] for s_ in steps):
+                        n_done = sum(1 for s_ in steps if s_[1])
                         with card("w-full q-pa-lg q-mb-lg"):
-                            section_header("Bắt đầu", "Hoàn thành các bước sau để đồng bộ lần đầu")
-                            with ui.column().classes("w-full gap-2 q-mt-sm"):
-                                first_todo = next(i for i, s in enumerate(steps) if not s[1])
+                            with ui.row().classes("w-full items-center justify-between"):
+                                section_header("Bắt đầu", "Hoàn thành các bước sau để đồng bộ lần đầu")
+                                ui.label(f"{n_done}/{len(steps)} bước").classes("pill brand")
+                            ui.linear_progress(n_done / len(steps), show_value=False).props("size=6px").classes("q-mt-md")
+                            with ui.grid().classes("w-full gap-3 q-mt-md grid-cols-1 sm:grid-cols-2 lg:grid-cols-4"):
+                                first_todo = next(i for i, s_ in enumerate(steps) if not s_[1])
                                 for i, (label, done, target) in enumerate(steps):
-                                    with ui.row().classes("items-center w-full no-wrap gap-3"):
-                                        with ui.element("div").classes("step-dot").style(
-                                                "background:#10b981;color:#fff" if done else
-                                                ("background:#5b5bd6;color:#fff" if i == first_todo else "background:var(--soft);color:var(--muted)")):
-                                            ui.icon("check", size="16px") if done else ui.label(str(i + 1))
-                                        ui.label(label).classes("text-weight-medium" if i == first_todo else "muted" if done else "")
-                                        ui.space()
-                                        if not done and i == first_todo:
-                                            ui.button("Làm ngay", icon="arrow_forward", on_click=lambda t=target: go(t)).props("flat no-caps dense")
+                                    cur = i == first_todo
+                                    with ui.element("div").classes("card-flat q-pa-md cursor-pointer").style(
+                                            "border-color:var(--brand)" if cur else "").on("click", lambda t=target: go(t)):
+                                        with ui.row().classes("items-center no-wrap gap-3"):
+                                            with ui.element("div").classes("step-dot").style(
+                                                    "background:var(--ok);color:#fff" if done else
+                                                    ("background:var(--brand);color:#fff" if cur else
+                                                     "background:var(--surface-3);color:var(--muted)")):
+                                                ui.icon("check", size="16px") if done else ui.label(str(i + 1))
+                                            with ui.column().classes("gap-0"):
+                                                ui.label(label).classes("muted" if done else "").style("font-weight:600")
+                                                ui.label("Xong" if done else ("Làm ngay →" if cur else "Chưa làm")).classes(
+                                                    "small").style("color:var(--brand-text)" if cur else "color:var(--faint)")
 
                     tiles = [
-                        ("Bài mới", c["new"], f"~{c['new_gb']:.2f} GB cần tải", "fiber_new", "#10b981", "new"),
-                        ("Cần xem lại", c["maybe"], "có thể đã có trong máy", "rule", "#f59e0b", "maybe"),
+                        ("Bài mới", c["new"], f"~{T.fmt_num(c['new_gb'])} GB cần tải", "fiber_new", "#12b76a", "new"),
+                        ("Cần xem lại", c["maybe"], "có thể đã có trong máy", "rule", "#f79009", "maybe"),
                         ("Đã có", c["have"], "khớp với file trong máy", "task_alt", "#64748b", "have"),
                         ("Đã tải", cnt.get("downloaded", 0), "bài tải bằng app", "download_done", "#0ea5e9", None),
-                        ("File trong máy", cnt.get("local", 0), f"{len(dirs)} thư mục", "folder_open", "#a855f7", None),
-                        ("Group theo dõi", len(S.cfg.get("groups") or []), f"{len(S.cfg.get('artists') or {})} nghệ sĩ đã gộp", "hub", "#5b5bd6", "sources"),
+                        ("File trong máy", cnt.get("local", 0), f"{len(dirs)} thư mục nhạc", "folder_open", "#a855f7", "library"),
+                        ("Group theo dõi", len(S.cfg.get("groups") or []),
+                         f"{len(S.cfg.get('artists') or {})} nghệ sĩ đã gộp", "hub", "#6d4aff", "sources"),
                     ]
-                    with ui.grid().classes("w-full gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6"):
+                    with ui.grid().classes("w-full gap-4 grid-cols-2 md:grid-cols-3 2xl:grid-cols-6"):
                         for label, num, sub, icon, color, target in tiles:
                             def click(t=target):
                                 if t in ("new", "maybe", "have"):
@@ -814,79 +842,116 @@ async def index():
                                     go("tracks")
                                 elif t:
                                     go(t)
-                            with card("tile").on("click", click):
-                                with ui.row().classes("items-center justify-between w-full no-wrap"):
-                                    with ui.column().classes("gap-0"):
-                                        ui.label(f"{num:,}".replace(",", ".")).classes("num")
-                                        ui.label(label).classes("text-weight-medium")
-                                    with ui.element("div").classes("ico").style(f"background:{color}1f;color:{color}"):
-                                        ui.icon(icon, size="22px")
-                                ui.label(sub).classes("lbl")
+                            with card("tile" if target else "q-pa-md").style("" if target else "padding:18px 20px").on(
+                                    "click", click):
+                                with ui.row().classes("items-start justify-between w-full no-wrap"):
+                                    with ui.column().classes("gap-1"):
+                                        ui.label(label).classes("muted").style("font-weight:500;font-size:13px")
+                                        ui.label(T.fmt_int(num)).classes("num")
+                                    with ui.element("div").classes("ico").style(f"background:{color}1c;color:{color}"):
+                                        ui.icon(icon, size="21px")
+                                ui.label(sub).classes("lbl q-mt-xs")
 
-                    # Nghệ sĩ có nhiều bài mới nhất
-                    by_artist: dict[str, list] = {}
-                    for r in S.results:
-                        if r.match.status == "new":
-                            by_artist.setdefault(r.artist, []).append(r)
-                    if by_artist:
-                        top = sorted(by_artist.items(), key=lambda kv: -len(kv[1]))[:12]
-                        with card("w-full q-pa-lg q-mt-lg"):
-                            section_header("Nghệ sĩ có nhiều bài mới", "Bấm để xem danh sách")
-                            with ui.row().classes("gap-2 q-mt-sm"):
-                                for name, lst in top:
-                                    def open_artist(n=name):
-                                        f_status.set_value("new")
-                                        f_artist.set_value(n)
-                                        go("tracks")
-                                    ui.chip(f"{name} · {len(lst)}", icon="person", on_click=open_artist).props("outline clickable")
-                    elif not S.results and core.counts(S.con).get("new", 0) == 0 and has_groups:
-                        with card("w-full q-mt-lg"):
-                            with ui.column().classes("empty items-center w-full"):
-                                ui.icon("cloud_sync", size="48px").classes("muted")
-                                ui.label("Chưa có dữ liệu – bấm “Đồng bộ ngay” để quét Telegram lần đầu.").classes("muted")
+                    with ui.grid().classes("w-full gap-4 q-mt-lg grid-cols-1 lg:grid-cols-5"):
+                        # Nghệ sĩ có nhiều bài mới nhất
+                        by_artist: dict[str, int] = {}
+                        for r in S.results:
+                            if r.match.status == "new":
+                                by_artist[r.artist] = by_artist.get(r.artist, 0) + 1
+                        with card("q-pa-lg lg:col-span-3"):
+                            section_header("Nghệ sĩ có nhiều bài mới", "Bấm để xem danh sách bài của nghệ sĩ")
+                            if not by_artist:
+                                with ui.column().classes("empty items-center w-full").style("padding:36px 8px"):
+                                    ui.icon("cloud_sync", size="40px").classes("muted")
+                                    ui.label("Chưa có bài mới – bấm “Quét Telegram…” để tìm bài mới." if has_groups
+                                             else "Chọn group cần theo dõi ở trang Nguồn & nghệ sĩ.").classes("muted")
+                            else:
+                                top = sorted(by_artist.items(), key=lambda kv: -kv[1])[:10]
+                                mx = top[0][1]
+                                with ui.column().classes("w-full gap-1 q-mt-md"):
+                                    for name, n in top:
+                                        def open_artist(n_=name):
+                                            f_status.set_value("new")
+                                            f_artist.set_value(n_)
+                                            go("tracks")
+                                        with ui.row().classes("w-full items-center no-wrap gap-3 cursor-pointer nav-item").style(
+                                                "margin:0;min-height:34px;padding:4px 8px").on("click", open_artist):
+                                            ui.label(name).classes("ellipsis").style("width:200px;color:var(--text);font-weight:500")
+                                            with ui.element("div").style("flex:1;height:6px;border-radius:9px;background:var(--surface-3)"):
+                                                ui.element("div").style(f"width:{max(4, n / mx * 100):.0f}%;height:100%;"
+                                                                        "border-radius:9px;background:var(--brand)")
+                                            ui.label(T.fmt_int(n)).classes("num-tab").style("width:56px;text-align:right;font-weight:600")
+                        # Dọn thư viện
+                        lib = getattr(S, "lib", None)
+                        with card("q-pa-lg lg:col-span-2"):
+                            with ui.row().classes("items-center gap-3 no-wrap"):
+                                with ui.element("div").classes("ico").style("background:#a855f71c;color:#a855f7"):
+                                    ui.icon("auto_fix_high", size="21px")
+                                section_header("Dọn thư viện", "Chuẩn hoá tên file và lọc file trùng")
+                            if lib is not None and lib.rows:
+                                n_change = sum(1 for r in lib.rows if r["changed"])
+                                n_unsure = sum(1 for r in lib.rows if r["conf"] != "high")
+                                facts = [(T.fmt_int(n_change), "file cần đổi tên"), (T.fmt_int(n_unsure), "tên chưa chắc")]
+                                if lib.groups is not None:
+                                    facts.append((T.fmt_int(len(lib.groups)), "nhóm nghi trùng"))
+                                with ui.row().classes("w-full gap-6 q-mt-md"):
+                                    for v, l_ in facts:
+                                        with ui.column().classes("gap-0"):
+                                            ui.label(v).classes("num-tab").style("font-size:22px;font-weight:700")
+                                            ui.label(l_).classes("muted small")
+                            else:
+                                ui.label("Đặt lại tên theo quy ước “Tên Bài (Producer Remix) [Bản]”, giữ dấu tiếng Việt; "
+                                         "tìm file trùng bằng vân tay âm thanh và nghe so sánh A/B.").classes("muted q-mt-md")
+                            T.btn("Mở Dọn thư viện", "arrow_forward", lambda: go("library")).classes("q-mt-md")
 
                 dashboard()
 
         # ============================================================ TRACKS
         with ui.tab_panel("tracks").classes("q-pa-none"):
             with ui.element("div").classes("page"):
-                with ui.row().classes("w-full items-end justify-between q-mb-md"):
-                    with ui.column().classes("gap-1"):
-                        ui.label("Bài mới").classes("h-title")
-                        summary = ui.label("").classes("h-sub")
-                    with ui.row().classes("gap-2"):
-                        ui.button("Quét Telegram…", icon="cloud_sync", on_click=open_scan_dialog).props("outline no-caps")
-                        ui.button("Đối chiếu lại", icon="compare_arrows", on_click=do_compare).props("outline no-caps")
-                        dl_all_btn = ui.button("Tải tất cả bài mới", icon="download",
-                                               on_click=lambda: do_download([r.as_dict() for r in S.results if r.match.status == "new"])
-                                               ).props("unelevated no-caps")
+                with T.page_header("Bài mới", "") as hdr:
+                    summary = hdr.sub
+                    T.btn("Đối chiếu lại", "compare_arrows", do_compare)
+                    ai_names_btn = T.btn("AI đọc tên", "auto_awesome",
+                                         lambda: ai_read_names([S.by_id[i] for i in view["ids"] if i in S.by_id
+                                                                and S.by_id[i].match.status != "have"]))
+                    ai_names_btn.props("color=accent").classes(remove="btn-soft")
+                    ai_names_btn.tooltip("Nhờ Gemini đọc tên các bài đang lọc (tên bài, producer, bản) để đối chiếu "
+                                         "chính xác hơn")
+                    T.btn("Quét Telegram…", "cloud_sync", open_scan_dialog)
+                    dl_all_btn = T.btn("Tải tất cả bài mới", "download", lambda: download_all_new(), kind="primary")
 
                 with card("w-full q-pa-md"):
                     with ui.row().classes("w-full items-center gap-3"):
-                        f_status = ui.toggle({"new": "Mới", "maybe": "Cần xem lại", "have": "Đã có", "all": "Tất cả"},
-                                             value="new").props("no-caps rounded unelevated toggle-color=primary")
-                        f_search = ui.input(placeholder="Tìm tên bài, file trong máy…").props(
-                            "outlined dense clearable debounce=250").classes("w-72")
-                        with f_search.add_slot("prepend"):
-                            ui.icon("search")
+                        f_status = T.seg({"new": "Mới", "maybe": "Cần xem lại", "have": "Đã có", "all": "Tất cả"}, "new")
+                        f_search = T.search_input("Tìm tên bài, nghệ sĩ, file trong máy…")
                         f_artist = ui.select(["(Tất cả nghệ sĩ)"], value="(Tất cả nghệ sĩ)", with_input=True).props(
                             "outlined dense options-dense").classes("w-60")
                         scan_art_btn = ui.button(icon="cloud_sync", on_click=lambda: scan_artist(f_artist.value)).props(
                             "flat round color=primary")
                         scan_art_btn.tooltip("Quét Telegram chỉ cho nghệ sĩ này")
                         scan_art_btn.set_visibility(False)
-                        f_lossless = ui.switch("Chỉ lossless")
-                        shown_lbl = ui.label("").classes("muted q-ml-auto").style("font-size:13px")
+                        f_fresh = ui.switch("Chỉ bài vừa quét").props("dense")
+                        f_fresh.tooltip("Chỉ hiện bài lần đầu tìm thấy ở lần quét Telegram gần nhất")
+                        f_lossless = ui.switch("Chỉ lossless").props("dense")
+                        with ui.icon("help_outline", size="18px").classes("faint cursor-pointer"):
+                            with ui.tooltip().props("max-width=380px"):
+                                ui.html(STATUS_HELP, sanitize=False)
+                        shown_lbl = ui.label("").classes("muted small q-ml-auto")
 
-                    with ui.row().classes("selbar w-full items-center q-mt-md") as selbar:
-                        ui.icon("check_box")
-                        sel_lbl = ui.label("")
+                    with ui.row().classes("selbar w-full items-center q-mt-md no-wrap") as selbar:
+                        ui.icon("check_circle", size="20px")
+                        sel_lbl = ui.label("").style("font-weight:600")
+                        sel_all_btn = ui.button("", on_click=lambda: select_all_filtered()).props(
+                            "flat dense no-caps color=white").style("text-decoration:underline;font-weight:500")
                         ui.space()
                         ui.button("Tải các bài đã chọn", icon="download",
-                                  on_click=lambda: do_download(list(table.selected))).props("unelevated no-caps color=white text-color=primary")
+                                  on_click=lambda: confirm_download(list(table.selected), always=False)).props(
+                            "unelevated no-caps color=white text-color=primary")
                         ui.button("Đã có / bỏ qua", icon="do_not_disturb_on",
                                   on_click=lambda: (do_ignore(list(table.selected)), clear_sel())).props("flat no-caps color=white")
-                        ui.button(icon="close", on_click=lambda: clear_sel()).props("flat round dense color=white")
+                        ui.button(icon="close", on_click=lambda: clear_sel()).props("flat round dense color=white").tooltip(
+                            "Bỏ chọn")
                     selbar.set_visibility(False)
 
                     columns = [
@@ -900,9 +965,8 @@ async def index():
                         {"name": "actions", "label": "", "field": "id"},
                     ]
                     table = ui.table(rows=[], columns=columns, row_key="id", selection="multiple",
-                                     pagination={"rowsPerPage": 50, "sortBy": None}).classes("w-full q-mt-sm").props(
-                        "flat dense separator=horizontal rows-per-page-label='Dòng mỗi trang' "
-                        "no-data-label='Không có bài nào' :rows-per-page-options='[25,50,100,200]'")
+                                     pagination=50).classes("w-full q-mt-sm").props(TABLE_PROPS)
+                    pager = T.Pager(table, view=lambda d: {**d, "playing": d["id"] == player["id"]})
                     table.add_slot("body-cell-status", STATUS_SLOT)
                     table.add_slot("body-cell-title", TITLE_SLOT)
                     table.add_slot("body-cell-fmt", FMT_SLOT)
@@ -910,7 +974,7 @@ async def index():
                     table.add_slot("body-cell-actions", ACTIONS_SLOT)
                     table.add_slot("no-data", """
                         <div class="full-width column items-center q-pa-xl muted">
-                          <q-icon name="library_music" size="44px"/>
+                          <q-icon name="library_music" size="44px" style="opacity:.5"/>
                           <div class="q-mt-sm">Không có bài nào ở mục này.</div>
                         </div>""")
 
@@ -919,23 +983,62 @@ async def index():
             table.update()
             on_select()
 
-
         def on_select(_=None):
             n = len(table.selected)
             selbar.set_visibility(n > 0)
-            mb = sum(r.get("size_mb", 0) for r in table.selected)
-            sel_lbl.text = f"Đã chọn {n} bài · {mb:,.0f} MB"
+            mb = sum((S.by_id[r["id"]].row["size"] or 0) for r in table.selected if r.get("id") in S.by_id) / 1e6
+            sel_lbl.text = f"Đã chọn {T.fmt_int(n)} bài · {T.fmt_size(mb)}"
+            total = len(pager.all)
+            sel_all_btn.set_visibility(0 < n < total)
+            sel_all_btn.text = f"Chọn cả {T.fmt_int(total)} bài đang lọc"
+
+        def select_all_filtered():
+            table.selected = [{"id": r["id"]} for r in pager.all]
+            table.update()
+            on_select()
 
         table.on_select(on_select)
         table.on("dl", lambda e: do_download([S.by_id[e.args["id"]].as_dict()] if e.args["id"] in S.by_id else []))
         table.on("ignore", lambda e: do_ignore([e.args]))
         table.on("play", lambda e: play(e.args["id"]))
 
-        def render_table():
+        async def confirm_download(items: list[dict], always: bool = True) -> None:
+            items = [S.by_id[it["id"]].as_dict() for it in items if it.get("id") in S.by_id]
+            items = [d for d in items if d.get("dl") not in ("done", "downloading", "queued")]
+            if not items:
+                ui.notify("Không có bài nào để tải.", type="info")
+                return
+            if always or len(items) > 30:
+                size = T.fmt_size(sum((d["size_mb"] or 0) for d in items))
+                with ui.dialog() as dlg, card("q-pa-lg").style("width:480px;max-width:100%"):
+                    ui.label(f"Tải {T.fmt_int(len(items))} bài?").classes("sec-title").style("font-size:18px")
+                    ui.label(f"Khoảng {size}, lưu vào {S.cfg.get('download_dir')}.").classes("muted q-mt-xs break")
+                    if len(items) > 300:
+                        with ui.element("div").classes("hint warn q-mt-md"):
+                            ui.icon("warning", size="18px").style("color:var(--warn)")
+                            ui.label("Danh sách rất dài. Nên lọc theo nghệ sĩ hoặc chỉ chọn những bài cần, "
+                                     "hoặc nghe thử rồi bấm D để tải từng bài.")
+                    with ui.row().classes("w-full justify-end gap-2 q-mt-lg"):
+                        T.btn("Huỷ", on_click=lambda: dlg.submit(False), kind="flat")
+                        T.btn(f"Tải {T.fmt_int(len(items))} bài", "download", lambda: dlg.submit(True), kind="primary")
+                ok = await dlg
+                dlg.delete()
+                if not ok:
+                    return
+            clear_sel()
+            await do_download(items)
+
+        view = {"ids": []}
+
+        async def download_all_new():
+            await confirm_download([r.as_dict() for r in S.results if r.match.status == "new"])
+
+        def render_table(reset_page: bool = False):
             st = f_status.value
             art = f_artist.value
             q = (f_search.value or "").lower().strip()
             ll = f_lossless.value
+            fr = f_fresh.value
             rows = []
             for r in S.results:
                 d = r.as_dict()
@@ -945,28 +1048,44 @@ async def index():
                     continue
                 if ll and not d["lossless"]:
                     continue
+                if fr and not d["fresh"]:
+                    continue
                 if q and q not in d["file_name"].lower() and q not in d["local"].lower() and q not in d["artist"].lower():
                     continue
-                rows.append({**d, "playing": d["id"] == player["id"]})   # bản sao: NiceGUI chỉ gửi khi khác bản trước
-            table.update_rows(rows)
+                rows.append(d)
+            pager.set(rows, reset_page=reset_page)
+            view["ids"] = [d["id"] for d in rows]
             on_select()
             c = stats()
-            f_status.set_options({"new": f"Mới · {c['new']}", "maybe": f"Cần xem lại · {c['maybe']}",
-                                  "have": f"Đã có · {c['have']}", "all": "Tất cả"}, value=st)
-            shown_lbl.text = f"Hiện {len(rows):,} bài".replace(",", ".")
-            summary.text = (f"{c['new']} bài mới (~{c['new_gb']:.2f} GB) · {c['maybe']} cần xem lại · {c['have']} đã có"
-                            if S.results else "Chưa đối chiếu – bấm “Quét Telegram” hoặc “Đối chiếu lại”.")
+            f_status.set_options({"new": f"Mới · {T.fmt_int(c['new'])}", "maybe": f"Cần xem lại · {T.fmt_int(c['maybe'])}",
+                                  "have": f"Đã có · {T.fmt_int(c['have'])}", "all": "Tất cả"}, value=st)
+            shown_lbl.text = f"{T.fmt_int(len(rows))} bài"
+            summary.text = (f"{T.fmt_int(c['new'])} bài mới (~{T.fmt_num(c['new_gb'])} GB) · {T.fmt_int(c['maybe'])} cần xem lại · "
+                            f"{T.fmt_int(c['have'])} đã có"
+                            if S.results else "Chưa đối chiếu – bấm “Quét Telegram…” hoặc “Đối chiếu lại”.")
+            n_fresh = sum(1 for r in S.results if r.fresh and r.match.status != "have")
+            f_fresh.text = f"Chỉ bài vừa quét · {T.fmt_int(n_fresh)}"
+            f_fresh.set_visibility(n_fresh > 0 or bool(f_fresh.value))
+            if n_fresh and S.results:
+                summary.text += f" · {T.fmt_int(n_fresh)} vừa quét được"
             dl_all_btn.set_enabled(c["new"] > 0)
 
-        for el in (f_status, f_artist, f_search, f_lossless):
-            el.on_value_change(lambda _: render_table())
+        for el in (f_status, f_artist, f_search, f_lossless, f_fresh):
+            el.on_value_change(lambda _: render_table(reset_page=True))
         f_artist.on_value_change(lambda e: scan_art_btn.set_visibility(bool(e.value) and e.value != "(Tất cả nghệ sĩ)"))
+
+        # ============================================================ DỌN THƯ VIỆN
+        with ui.tab_panel("library").classes("q-pa-none"):
+            with ui.element("div").classes("page"):
+                lib_api = library_ui.build(SimpleNamespace(
+                    S=S, guard=lambda label, fn: guard(label, fn), progress=progress, go=lambda k: go(k),
+                    save_cfg=lambda: core.save_raw_config(S.cfg),
+                    play_lib=lambda *a, **k: play_lib(*a, **k)))
 
         # ============================================================ SOURCES
         with ui.tab_panel("sources").classes("q-pa-none"):
             with ui.element("div").classes("page"):
-                ui.label("Nguồn & nghệ sĩ").classes("h-title")
-                ui.label("Chọn group cần theo dõi và gộp các kênh/topic khác tên nhưng cùng một DJ.").classes("h-sub q-mb-lg")
+                T.page_header("Nguồn & nghệ sĩ", "Chọn group cần theo dõi và gộp các kênh/topic khác tên nhưng cùng một DJ.")
 
                 with card("w-full q-pa-lg"):
                     with ui.row().classes("w-full items-center justify-between"):
@@ -990,13 +1109,11 @@ async def index():
                     with ui.row().classes("w-full items-center justify-between"):
                         section_header("Gộp nghệ sĩ", "Topic nào cùng một DJ thì đặt cùng tên nghệ sĩ. Để trống = dùng tên topic.")
                         with ui.row().classes("gap-2"):
-                            ui.button("Tải topic", icon="download", on_click=lambda: load_topics()).props("outline no-caps")
-                            ui.button("Tự gợi ý gộp", icon="auto_awesome", on_click=lambda: auto_suggest()).props("outline no-caps")
+                            ui.button("Tải topic", icon="download", on_click=lambda: load_topics()).props("outline no-caps").classes("btn-soft").props(remove="color")
+                            ui.button("Tự gợi ý gộp", icon="auto_awesome", on_click=lambda: auto_suggest()).props("outline no-caps").classes("btn-soft").props(remove="color")
                             ui.button("Lưu", icon="save", on_click=lambda: save_mapping()).props("unelevated no-caps")
                     with ui.row().classes("w-full items-center gap-3 q-mt-sm"):
-                        t_search = ui.input(placeholder="Lọc topic / nghệ sĩ…").props("outlined dense clearable").classes("w-72")
-                        with t_search.add_slot("prepend"):
-                            ui.icon("search")
+                        t_search = T.search_input("Lọc topic / nghệ sĩ…", debounce=0)
                         topics_info = ui.label("Bấm “Tải topic” để lấy danh sách topic của các group.").classes("muted").style("font-size:13px")
                     ui.html('<datalist id="artist-list"></datalist>', sanitize=False).classes("hidden")
                     t_table = ui.table(
@@ -1006,9 +1123,9 @@ async def index():
                             {"name": "group", "label": "Group", "field": "group", "align": "left", "sortable": True},
                             {"name": "artist", "label": "Nghệ sĩ (tên chuẩn)", "field": "artist", "align": "left", "sortable": True},
                             {"name": "skip", "label": "Bỏ qua", "field": "skip"},
-                        ]).classes("w-full q-mt-sm").props("flat dense separator=horizontal no-data-label='Chưa có topic'")
+                        ]).classes("w-full q-mt-sm").props(TABLE_PROPS + " no-data-label='Chưa có topic – bấm “Tải topic”'")
                     t_table.add_slot("body-cell-group", """
-                        <q-td :props="props"><q-chip dense outline icon="forum" :label="props.value" style="font-size:12px"/></q-td>""")
+                        <q-td :props="props"><span class="pill outline"><q-icon name="forum" size="12px"/>{{ props.value }}</span></q-td>""")
                     t_table.add_slot("body-cell-artist", """
                         <q-td :props="props" style="min-width:260px">
                           <q-input v-model="props.row.artist" dense outlined debounce="300" :placeholder="props.row.topic"
@@ -1172,8 +1289,7 @@ async def index():
         # ============================================================ SETTINGS
         with ui.tab_panel("settings").classes("q-pa-none"):
             with ui.element("div").classes("page"):
-                ui.label("Cài đặt").classes("h-title")
-                ui.label("Các thay đổi được lưu tự động.").classes("h-sub q-mb-lg")
+                T.page_header("Cài đặt", "Các thay đổi được lưu tự động.")
                 with ui.grid().classes("w-full gap-5 grid-cols-1 lg:grid-cols-2"):
                     with card("q-pa-lg"):
                         @ui.refreshable
@@ -1186,7 +1302,7 @@ async def index():
                                 with ui.row().classes("items-center gap-3 q-mt-md"):
                                     initials = "".join(x[0] for x in f"{me.first_name or ''} {me.last_name or ''}".split()[:2]).upper() or "?"
                                     with ui.element("div").classes("step-dot").style(
-                                            "width:44px;height:44px;background:#5b5bd6;color:#fff;font-size:16px"):
+                                            "width:44px;height:44px;background:var(--brand);color:#fff;font-size:16px"):
                                         ui.label(initials)
                                     with ui.column().classes("gap-0"):
                                         ui.label(f"{me.first_name or ''} {me.last_name or ''}".strip()).classes("text-weight-medium")
@@ -1272,7 +1388,7 @@ async def index():
                                         if not ok:
                                             ui.badge("không tồn tại", color="negative").props("outline")
                                         ui.button(icon="close", on_click=lambda i=i: remove_dir(i)).props("flat round dense size=sm")
-                                ui.button("Thêm thư mục", icon="create_new_folder", on_click=lambda: add_dir()).props("outline no-caps")
+                                ui.button("Thêm thư mục", icon="create_new_folder", on_click=lambda: add_dir()).props("outline no-caps").classes("btn-soft").props(remove="color")
                                 ui.label("Thư mục lưu bài tải về").classes("text-weight-medium q-mt-md")
                                 with ui.row().classes("folder-row w-full items-center no-wrap"):
                                     ui.icon("download", color="primary")
@@ -1297,6 +1413,98 @@ async def index():
                         s_pdl = ui.slider(min=1, max=6, step=1, value=S.cfg.get("parallel_downloads", 3)).props("label-always markers")
                         ui.label("Số topic quét cùng lúc").classes("q-mt-sm")
                         s_psc = ui.slider(min=1, max=6, step=1, value=S.cfg.get("parallel_scans", 3)).props("label-always markers")
+
+                    with card("q-pa-lg"):
+                        section_header("AI – Google AI Studio (tuỳ chọn)",
+                                       "Đọc tên file lộn xộn: tách tên bài, producer, bản; thêm dấu tiếng Việt")
+                        ui.markdown("Key miễn phí tại **[aistudio.google.com/apikey](https://aistudio.google.com/apikey)**. "
+                                    "Nhiều key sẽ được **xoay vòng** khi một key hết quota. Chỉ gửi *tên file*, không gửi "
+                                    "nhạc; gói miễn phí Google có thể dùng dữ liệu gửi lên để cải thiện sản phẩm."
+                                    ).classes("muted q-mt-sm").style("font-size:13px")
+                        own_keys = list(dict.fromkeys([k for k in [S.cfg.get("gemini_api_key") or "",
+                                                                   *(S.cfg.get("gemini_api_keys") or [])] if k]))
+                        g_file = ui.input("Dùng chung key từ file .env (GEMINI_API_KEY / GEMINI_API_KEYS)",
+                                          value=S.cfg.get("gemini_keys_file") or "",
+                                          placeholder="~/workspace/autoedit/.env").props("outlined dense clearable").classes(
+                            "w-full q-mt-sm")
+
+                        @ui.refreshable
+                        def key_list():
+                            with ui.row().classes("w-full items-center gap-2 q-mt-sm"):
+                                env_n = len(set(library.keys_from_env_file(g_file.value))) if g_file.value else 0
+                                if g_file.value:
+                                    ui.html(f'<span class="pill {"brand" if env_n else "warn"}">'
+                                            f'{env_n} key từ file .env</span>', sanitize=False)
+                                for k in own_keys:
+                                    with ui.element("span").classes("pill outline mono"):
+                                        ui.label(library.mask_key(k))
+                                        ui.icon("close", size="14px").classes("cursor-pointer q-ml-xs").on(
+                                            "click", lambda _, k=k: (own_keys.remove(k), key_list.refresh()))
+                                if not own_keys and not g_file.value:
+                                    ui.label("Chưa có key.").classes("faint small")
+
+                        key_list()
+                        g_file.on("blur", lambda _: key_list.refresh())
+                        with ui.row().classes("w-full items-center no-wrap gap-2 q-mt-sm"):
+                            g_key = ui.input("Thêm key", password=True, password_toggle_button=True).props(
+                                "outlined dense").classes("col")
+
+                            def add_key():
+                                k = (g_key.value or "").strip()
+                                if k and k not in own_keys:
+                                    own_keys.append(k)
+                                g_key.value = ""
+                                key_list.refresh()
+                            g_key.on("keydown.enter", lambda _: add_key())
+                            T.btn("Thêm", "add", add_key)
+                        g_model = ui.input("Model (đổi tên / thêm dấu ở Dọn thư viện)",
+                                           value=S.cfg.get("gemini_model") or "gemini-flash-latest").props(
+                            "outlined dense").classes("w-full q-mt-sm")
+                        g_after = ui.switch("Quét Telegram xong tự nhờ AI đọc tên các bài vừa quét",
+                                            value=bool(S.cfg.get("ai_after_scan", True))).classes("q-mt-xs")
+                        g_status = ui.label("").classes("muted q-mt-xs break").style("font-size:12px")
+
+                        async def save_ai(check: bool = True):
+                            S.cfg["gemini_api_key"] = ""
+                            S.cfg["gemini_api_keys"] = list(own_keys)
+                            S.cfg["gemini_keys_file"] = (g_file.value or "").strip()
+                            S.cfg["gemini_model"] = (g_model.value or "").strip() or "gemini-flash-latest"
+                            S.cfg["ai_after_scan"] = bool(g_after.value)
+                            core.save_raw_config(S.cfg)
+                            key_list.refresh()
+                            keys = library.gemini_keys(S.cfg)
+                            if not check or not keys:
+                                g_status.text = "Đã lưu." if keys else "Đã lưu – chưa có key nào."
+                                return
+                            g_status.text = f"Đang kiểm tra {len(keys)} key…"
+                            try:
+                                g_status.text = "✔ " + await run.io_bound(library.gemini_check, keys, S.cfg["gemini_model"])
+                            except Exception as e:  # noqa: BLE001
+                                g_status.text = "✖ " + str(e)
+                        T.btn("Lưu & kiểm tra", "verified", save_ai, kind="primary").classes("q-mt-sm")
+
+                    with card("q-pa-lg"):
+                        _lib = library
+                        section_header("File trùng", "Bản thừa được chuyển (không xoá) sang thư mục này – nằm ngoài thư viện "
+                                       "để app và Mixxx không quét lại")
+
+                        @ui.refreshable
+                        def dup_dir_row():
+                            with ui.row().classes("folder-row w-full items-center no-wrap q-mt-md"):
+                                ui.icon("folder_special", color="orange")
+                                ui.label(str(_lib.dup_root(S.cfg))).classes("mono ellipsis").style("flex:1")
+                                ui.button("Đổi", on_click=lambda: change_dup()).props("flat no-caps dense")
+                        dup_dir_row()
+
+                        async def change_dup():
+                            p_ = await pick_folder(str(_lib.dup_root(S.cfg).parent))
+                            if p_:
+                                if any(Path(p_).resolve().is_relative_to(d.resolve()) for d in core.music_dirs(S.cfg) if d.exists()):
+                                    ui.notify("Nên chọn thư mục nằm ngoài thư mục nhạc.", type="warning")
+                                    return
+                                S.cfg["dup_dir"] = p_
+                                core.save_raw_config(S.cfg)
+                                dup_dir_row.refresh()
 
         def save_prefs(_=None):
             S.cfg.update(have_threshold=int(s_have.value), maybe_threshold=int(min(s_maybe.value, s_have.value - 1)),
@@ -1348,52 +1556,68 @@ async def index():
     with ui.page_sticky(position="bottom-right", x_offset=20, y_offset=20):
         with card("taskpanel q-pa-md") as panel:
             with ui.row().classes("w-full items-center no-wrap gap-2"):
-                t_spin = ui.spinner(size="20px")
+                t_spin = ui.spinner(size="18px", color="primary")
                 t_icon = ui.icon("check_circle", color="positive", size="20px")
-                t_title = ui.label("").classes("text-weight-medium ellipsis").style("flex:1")
-                t_stop = ui.button("Dừng", on_click=lambda: S.cancel and S.cancel.set()).props("flat dense no-caps color=negative")
-                ui.button(icon="close", on_click=lambda: setattr(S, "finished_at", 1)).props("flat round dense size=sm")
+                t_title = ui.label("").classes("ellipsis").style("flex:1;font-weight:600")
+                t_stop = ui.button("Dừng", icon="stop", on_click=lambda: stop_task()).props(
+                    "flat dense no-caps color=negative size=sm")
+                ui.button(icon="close", on_click=lambda: setattr(S, "finished_at", 1)).props(
+                    "flat round dense size=sm").classes("muted").props(remove="color").tooltip("Ẩn")
             t_bar = ui.linear_progress(value=0, show_value=False).props("rounded size=6px").classes("q-mt-sm")
-            t_msg = ui.label("").classes("muted ellipsis q-mt-xs").style("font-size:12px")
-            with ui.expansion("Nhật ký").props("dense").classes("w-full").style("font-size:12px"):
-                t_log = ui.log(max_lines=400).classes("mono w-full").style("height:180px")
+            t_msg = ui.label("").classes("muted ellipsis q-mt-xs small")
+            with ui.expansion("Nhật ký", icon="receipt_long").props("dense dense-toggle").classes("w-full q-mt-xs").style(
+                    "font-size:12px"):
+                t_log = ui.log(max_lines=400).classes("mono w-full").style(
+                    "height:180px;background:var(--surface-2);border-radius:8px;padding:6px 8px")
     panel.set_visibility(False)
 
-    # ---------------------------------------------------------------- thanh nghe thử (cố định ở đáy)
-    with ui.element("div").classes("ms-bar"):
-        with ui.row().classes("w-full items-center no-wrap gap-4"):
-            with ui.element("div").classes("ms-cover"):
-                ui.icon("music_note", size="24px")
-            with ui.column().classes("gap-0").style("min-width:0;flex:1 1 260px;max-width:360px"):
-                p_title = ui.label("").classes("text-weight-bold ellipsis").style("max-width:100%")
-                p_sub = ui.label("").classes("muted ellipsis").style("font-size:12px;max-width:100%")
-                p_reason = ui.label("").classes("text-orange-9 ellipsis").style("font-size:12px;max-width:100%")
-                ui.html('<span class="ms-err"></span>', sanitize=False)
-            with ui.column().classes("gap-1").style("flex:2 1 320px;min-width:240px"):
-                ui.html('<audio class="ms-audio" controls preload="auto"></audio>', sanitize=False).classes("w-full")
-                with ui.row().classes("items-center gap-1 no-wrap"):
-                    ui.label("Nhảy tới").classes("muted").style("font-size:12px")
-                    for pct in (25, 50, 75):
-                        ui.button(f"{pct}%", on_click=lambda p=pct: ui.run_javascript(f"msPlayer.seekPct({p / 100})")
-                                  ).props("flat dense no-caps size=sm")
-                    ui.button("+30s", on_click=lambda: ui.run_javascript("msPlayer.skip(30)")).props("flat dense no-caps size=sm")
-                    p_src = ui.toggle({"tg": "Bản Telegram", "local": "Bản trong máy"}, value="tg").props(
-                        "dense no-caps rounded size=sm toggle-color=accent unelevated").classes("q-ml-sm")
-            with ui.row().classes("items-center gap-1 no-wrap"):
-                ui.button(icon="skip_previous", on_click=lambda: step(-1)).props("flat round").tooltip("Bài trước (P)")
-                ui.button(icon="skip_next", on_click=lambda: step(1)).props("flat round").tooltip("Bài tiếp (N)")
-                p_dl = ui.button("Tải", icon="download", on_click=lambda: p_download()).props("unelevated no-caps")
-                p_dl.tooltip("Tải bài này và chuyển sang bài tiếp (D)")
-                ui.button("Bỏ qua", icon="do_not_disturb_on", on_click=lambda: p_ignore()).props(
-                    "outline no-caps color=grey-7").tooltip("Đánh dấu đã có / bỏ qua và chuyển bài (X)")
-                ui.button(icon="close", on_click=lambda: close_player()).props("flat round").tooltip("Đóng (Esc)")
-        ui.html('<div class="ms-keys q-mt-xs"><kbd>Space</kbd> phát/dừng · <kbd>←</kbd><kbd>→</kbd> tua 15s · '
-                '<kbd>1</kbd>–<kbd>9</kbd> nhảy 10–90% · <kbd>N</kbd>/<kbd>P</kbd> bài tiếp/trước · '
-                '<kbd>D</kbd> tải · <kbd>X</kbd> bỏ qua · <kbd>C</kbd> đổi bản Telegram/trong máy · <kbd>Esc</kbd> đóng</div>',
-                sanitize=False)
+    def stop_task():
+        if S.cancel:
+            S.cancel.set()
+            progress("Đang dừng…")
 
-    def mark_playing():
-        table.update_rows([{**r, "playing": r["id"] == player["id"]} for r in table.rows], clear_selection=False)
+    # ---------------------------------------------------------------- thanh nghe thử (cố định ở đáy)
+    KEYS_TRACKS = ("<kbd>Space</kbd> phát / dừng<br><kbd>←</kbd><kbd>→</kbd> tua 15 giây · <kbd>1</kbd>–<kbd>9</kbd> nhảy 10–90%<br>"
+                   "<kbd>N</kbd> / <kbd>P</kbd> bài tiếp / trước<br><kbd>D</kbd> tải bài này · <kbd>X</kbd> bỏ qua<br>"
+                   "<kbd>C</kbd> đổi bản Telegram ↔ trong máy<br><kbd>Esc</kbd> đóng")
+    KEYS_LIB = ("<kbd>Space</kbd> phát / dừng<br><kbd>←</kbd><kbd>→</kbd> tua 15 giây · <kbd>1</kbd>–<kbd>9</kbd> nhảy 10–90%<br>"
+                "<kbd>N</kbd> / <kbd>P</kbd> file tiếp / trước<br><kbd>C</kbd> chuyển bản A → B → C (giữ vị trí)<br><kbd>Esc</kbd> đóng")
+    with ui.element("div").classes("ms-bar"):
+        with ui.element("div").classes("ms-grid"):
+            with ui.row().classes("items-center no-wrap gap-3").style("min-width:0"):
+                with ui.element("div").classes("ms-cover"):
+                    for _ in range(4):
+                        ui.element("span")
+                with ui.column().classes("gap-0").style("min-width:0;flex:1"):
+                    p_title = ui.label("").classes("ellipsis").style("max-width:100%;font-weight:600")
+                    p_sub = ui.label("").classes("muted ellipsis small").style("max-width:100%")
+                    p_reason = ui.label("").classes("ellipsis small").style("max-width:100%;color:var(--warn)")
+                    ui.html('<span class="ms-err"></span>', sanitize=False)
+            with ui.column().classes("gap-1 w-full"):
+                ui.html(T.PLAYER_TRANSPORT, sanitize=False).classes("w-full")
+            with ui.row().classes("items-center no-wrap gap-2 justify-end"):
+                p_src = T.seg({"tg": "Telegram", "local": "Trong máy"}, "tg").classes("ms-seg")
+                p_src.tooltip("Nghe bản trên Telegram hoặc bản trong máy, giữ nguyên vị trí (phím C)")
+                p_alt = T.seg({}, None).classes("ms-seg")
+                p_alt.tooltip("Chuyển giữa các bản trong nhóm, giữ nguyên vị trí đang nghe (phím C)")
+                p_alt.set_visibility(False)
+                p_dl = ui.button(icon="download", on_click=lambda: p_download()).props("unelevated round dense color=primary")
+                p_dl.tooltip("Tải bài này và nghe bài tiếp (D)")
+                p_ign = ui.button(icon="do_not_disturb_on", on_click=lambda: p_ignore()).props("flat round dense").classes("muted").props(remove="color")
+                p_ign.tooltip("Đã có / bỏ qua và nghe bài tiếp (X)")
+                ui.html(T.PLAYER_VOLUME, sanitize=False).classes("gt-sm")
+                with ui.button(icon="keyboard").props("flat round dense").classes("muted gt-xs").props(remove="color"):
+                    with ui.tooltip().props("anchor='top middle' self='bottom middle'"):
+                        p_keys = ui.html(KEYS_TRACKS, sanitize=False).classes("ms-keys")
+                ui.button(icon="close", on_click=lambda: close_player()).props("flat round dense").classes("muted").props(remove="color").tooltip(
+                    "Đóng (Esc)")
+
+    def mark_playing(follow: bool = False):
+        if follow and player["id"]:
+            ids = [r["id"] for r in pager.all]
+            if player["id"] in ids and pager.pg.get("rowsPerPage"):
+                pager.pg["page"] = ids.index(player["id"]) // pager.pg["rowsPerPage"] + 1
+        pager.render()
 
     def play(row_id: str, src: str = "tg", keep: bool = False):
         r = S.by_id.get(row_id)
@@ -1407,7 +1631,9 @@ async def index():
             return
         url = (f"/preview/tg/{d['chat_id']}/{d['msg_id']}" if src == "tg"
                else "/preview/local?path=" + quote(d["local_path"]))
-        player.update(id=row_id, src=src)
+        player.update(id=row_id, src=src, ctx="tracks")
+        set_player_mode("tracks")
+        lib_api.on_play(None)
         ui.run_javascript(f"msPlayer.load({json.dumps(url)}, {'true' if keep else 'false'})")
         if src == "tg":
             p_title.text = d["file_name"]
@@ -1424,7 +1650,48 @@ async def index():
         p_src.set_value(src)
         player["sync"] = False
         p_dl.set_enabled(d.get("dl") not in ("done", "downloading", "queued"))
-        mark_playing()
+        mark_playing(follow=True)
+
+    def set_player_mode(mode: str):
+        lib = mode == "lib"
+        p_keys.content = KEYS_LIB if lib else KEYS_TRACKS
+        p_dl.set_visibility(not lib)
+        p_ign.set_visibility(not lib)
+        if lib:
+            p_src.set_visibility(False)
+        p_alt.set_visibility(lib and len(player["alts"]) > 1)
+
+    lib_meta: dict[str, tuple[str, str]] = {}
+
+    def play_lib(path: str, queue: list[str], alts: list[str] | None = None, title: str | None = None,
+                 sub: str | None = None, keep: bool = False, metas: dict | None = None):
+        """Nghe file trong thư viện (trang Dọn thư viện). alts: các bản để so A/B, giữ vị trí khi chuyển.
+        metas: {path: (tiêu đề, dòng phụ)} cho cả hàng đợi, để bài tiếp theo cũng hiện đúng tên."""
+        if metas:
+            lib_meta.update(metas)
+        if title:
+            lib_meta[path] = (title, sub or "")
+        player.update(id=None, ctx="lib", path=path, queue=list(queue), alts=list(alts or []))
+        url = "/preview/local?path=" + quote(path)
+        ui.run_javascript(f"msPlayer.load({json.dumps(url)}, {'true' if keep else 'false'})")
+        default = ((chr(65 + player["alts"].index(path)) + ". ") if path in player["alts"] else "") + os.path.basename(path)
+        t, s_ = lib_meta.get(path, (default, os.path.dirname(path)))
+        p_title.text, p_sub.text = t, s_
+        ext = Path(path).suffix.lower()
+        p_reason.text = ("Trình duyệt thường không phát được " + ext.upper().lstrip(".") + ".") if ext in core.BROWSER_UNPLAYABLE else ""
+        player["sync"] = True
+        if player["alts"]:
+            p_alt.set_options({a: chr(65 + i) for i, a in enumerate(player["alts"])}, value=path)
+        player["sync"] = False
+        set_player_mode("lib")
+        lib_api.on_play(path)
+        if any(r.get("playing") for r in table.rows):
+            mark_playing()
+
+    def on_alt_change(e):
+        if not player["sync"] and e.value and player["ctx"] == "lib" and e.value != player["path"]:
+            play_lib(e.value, player["queue"], player["alts"], keep=True)
+    p_alt.on_value_change(on_alt_change)
 
     def on_src_change(e):
         if not player["sync"] and player["id"]:
@@ -1432,7 +1699,7 @@ async def index():
     p_src.on_value_change(on_src_change)
 
     def neighbour(delta: int) -> str | None:
-        ids = [r["id"] for r in table.rows]
+        ids = [r["id"] for r in pager.all]
         if not ids:
             return None
         i = ids.index(player["id"]) if player["id"] in ids else (-1 if delta > 0 else len(ids))
@@ -1440,6 +1707,15 @@ async def index():
         return ids[j] if 0 <= j < len(ids) else None
 
     def step(delta: int):
+        if player["ctx"] == "lib":
+            q = player["queue"]
+            i = q.index(player["path"]) if player["path"] in q else -1
+            j = i + delta
+            if 0 <= j < len(q):
+                play_lib(q[j], q, player["alts"] if q[j] in player["alts"] else None)
+            else:
+                ui.notify("Đã hết danh sách.", type="info")
+            return
         nxt = neighbour(delta)
         if nxt:
             play(nxt)
@@ -1447,8 +1723,9 @@ async def index():
             ui.notify("Đã hết danh sách.", type="info")
 
     def close_player():
-        player.update(id=None)
+        player.update(id=None, path=None)
         ui.run_javascript("msPlayer.show(false)")
+        lib_api.on_play(None)
         mark_playing()
 
     async def p_download():
@@ -1471,6 +1748,14 @@ async def index():
 
     async def on_key(e):
         k = e.args[0] if isinstance(e.args, list) else e.args
+        if player["ctx"] == "lib" and k in ("download", "ignore"):
+            return
+        if player["ctx"] == "lib" and k == "compare":
+            alts = player["alts"]
+            if len(alts) > 1 and player["path"] in alts:
+                nxt = alts[(alts.index(player["path"]) + 1) % len(alts)]
+                play_lib(nxt, player["queue"], alts, keep=True)
+            return
         if k == "next":
             step(1)
         elif k == "prev":
@@ -1509,20 +1794,19 @@ async def index():
             render_table()
             dashboard.refresh()
             c = stats()
-            nav_badges["tracks"].text = str(c["new"]) if c["new"] else ""
+            nav_badges["tracks"].text = T.fmt_int(c["new"]) if c["new"] else ""
             nav_badges["tracks"].set_visibility(bool(c["new"]))
             ls, lc = core.meta_get(S.con, "last_scan"), core.meta_get(S.con, "last_compare")
             last_lbl.text = (f"Quét Telegram: {ls or 'chưa'}\nĐối chiếu: {lc or 'chưa'}")
         if seen["dl_ver"] != S.dl_ver:
             seen["dl_ver"] = S.dl_ver
-            table.update_rows([{**r, "dl": S.by_id[r["id"]].as_dict().get("dl", "")} if r["id"] in S.by_id else r
-                               for r in table.rows], clear_selection=False)
+            pager.render()
 
     ui.timer(0.4, tick)
     go("home" if core.credentials_ok(S.cfg) else "settings")
     await refresh_account()
-    if not S.results and core.counts(S.con).get("new", 0):
-        ui.timer(0.3, do_compare, once=True)   # tự đối chiếu khi mở app (nhanh nhờ cache)
+    if not S.results and not S.busy:
+        background_tasks.create(compare_bg(), name="compare_bg")   # tự đối chiếu khi mở app (nhanh nhờ cache)
 
 
 if __name__ in {"__main__", "__mp_main__"}:

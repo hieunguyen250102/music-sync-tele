@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import sqlite3
@@ -42,6 +43,15 @@ DEFAULT_CONFIG = {
     "groups": [],
     "skip_topics": ["General"],
     "artists": {},
+    # Dọn thư viện
+    "producers": {},                 # {tên chuẩn: [cách viết khác]} người dùng xác nhận
+    "write_tags": True,
+    "dup_dir": "",                   # trống = <thư mục nhạc>_trung_lap (ngoài thư viện)
+    "gemini_api_key": "",
+    "gemini_api_keys": [],           # nhiều key -> xoay vòng khi hết quota
+    "gemini_keys_file": "",          # đọc thêm GEMINI_API_KEY(S) từ file .env của dự án khác
+    "gemini_model": "gemini-flash-latest",
+    "ai_after_scan": True,           # quét Telegram xong tự nhờ AI đọc tên các bài vừa quét
 }
 
 Progress = Callable[[str, float | None], None]  # (message, fraction 0..1 | None)
@@ -292,6 +302,8 @@ def db() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
         """
     )
+    if "seen_at" not in {r["name"] for r in con.execute("PRAGMA table_info(tracks)")}:
+        con.execute("ALTER TABLE tracks ADD COLUMN seen_at TEXT")   # lúc app thấy bài lần đầu (lần quét nào)
     cols = {r["name"] for r in con.execute("PRAGMA table_info(progress)")}
     for col, decl in (("oldest_id", "INTEGER"), ("full", "INTEGER DEFAULT 1"), ("scanned_at", "TEXT")):
         if col not in cols:   # lần quét cũ luôn quét hết lịch sử -> full=1
@@ -340,6 +352,7 @@ def counts(con: sqlite3.Connection) -> dict[str, int]:
 class LocalTrack:
     path: str
     key: TrackKey
+    note: str = ""        # khớp qua tên cũ / bản trùng đã chuyển đi -> ghi chú cho người dùng
 
 
 _LOCAL_KEY_CACHE: dict[str, tuple[float, int, LocalTrack]] = {}
@@ -547,7 +560,7 @@ class Matcher:
             elif status == "have" and diff > 15:
                 status = "maybe"
                 reasons.append(f"lệch thời lượng {diff}s")
-        return Match(status, round(score, 1), lt.path, "; ".join(reasons))
+        return Match(status, round(score, 1), lt.path, "; ".join(reasons + ([lt.note] if lt.note else [])))
 
     def match(self, tk: TrackKey) -> Match:
         if not self.local or not tk.strings:
@@ -571,6 +584,8 @@ class Result:
     key: TrackKey
     match: Match = field(default_factory=lambda: Match("new"))
     copies: int = 1               # số nguồn (group/topic) có cùng bài
+    fresh: bool = False           # tìm thấy ở lần quét Telegram gần nhất
+    ident: object = None          # library.Parsed: tên bài / producer / bản tách từ tên file
     _dict: dict | None = None
 
     @property
@@ -603,6 +618,7 @@ class Result:
                 "score": self.match.score,
                 "reason": self.match.reason,
                 "date": (r["date"] or "")[:10],
+                "fresh": self.fresh,
             }
         return self._dict
 
@@ -612,9 +628,42 @@ class Result:
             self._dict["status"] = status
 
 
+def history_aliases(con: sqlite3.Connection, local: list[LocalTrack]) -> list[LocalTrack]:
+    """File đã đổi tên / bản trùng đã chuyển ra ngoài (trang Dọn thư viện) vẫn khớp được với bài trên Telegram
+    theo TÊN CŨ: tên trên Telegram thường giống tên file gốc chứ không giống tên đã chuẩn hoá."""
+    try:
+        ops = con.execute("SELECT kind, old_path, new_path, old_tags FROM lib_ops WHERE undone=0 ORDER BY id").fetchall()
+    except sqlite3.OperationalError:            # chưa dùng Dọn thư viện
+        return []
+    nxt = {o["old_path"]: o for o in ops}
+    by_path = {lt.path: lt for lt in local}
+    out: list[LocalTrack] = []
+    for old, o in nxt.items():
+        p, moved, seen = old, False, set()
+        while p in nxt and p not in seen:      # theo chuỗi: A -> đổi tên B -> chuyển C
+            seen.add(p)
+            moved |= nxt[p]["kind"] == "move"
+            p = nxt[p]["new_path"]
+        cur = by_path.get(p)
+        if cur is None and not (moved and os.path.isfile(p)):
+            continue
+        try:
+            t = json.loads(o["old_tags"]) if o["old_tags"] else {}
+        except ValueError:
+            t = {}
+        name = os.path.basename(old)
+        key = make_key(name, t.get("artist"), t.get("title"), cur.key.duration if cur else 0)
+        note = (f"bản trùng đã chuyển ra thư mục file trùng (tên cũ: {name})" if moved and cur is None
+                else f"khớp tên cũ: {name}")
+        out.append(LocalTrack(p, key, note))
+    return out
+
+
 def compute(cfg: dict, con: sqlite3.Connection, progress: Progress = _noop) -> list[Result]:
     t0 = time.time()
     local = refresh_local(cfg, con, progress)
+    local = local + history_aliases(con, local)
+    last_scan_ts = meta_get(con, "last_scan_ts")
     amap = alias_map(cfg)
     skip = {norm_name(s) for s in cfg.get("skip_topics") or []}
     rows = con.execute("SELECT * FROM tracks WHERE status='new'").fetchall()
@@ -629,6 +678,7 @@ def compute(cfg: dict, con: sqlite3.Connection, progress: Progress = _noop) -> l
             continue
         artist = resolve_artist(amap, src)
         res = Result(r, artist, make_key(r["file_name"], r["performer"], r["title"], r["duration"] or 0, artist))
+        res.fresh = bool(last_scan_ts) and r["seen_at"] == last_scan_ts
         if not res.key.strings:
             continue
         h = holder_of.get(res.key.main)
@@ -637,7 +687,10 @@ def compute(cfg: dict, con: sqlite3.Connection, progress: Progress = _noop) -> l
             holders.append(h)
             holder_of[res.key.main] = h
         elif res.quality > h[0].quality:
+            res.fresh = res.fresh and h[0].fresh     # bài đã có ở group khác từ trước -> không tính là vừa quét
             h[0] = res
+        else:
+            h[0].fresh = h[0].fresh and res.fresh
         h[1] += 1
 
     matcher = Matcher(local, int(cfg.get("have_threshold", 90)), int(cfg.get("maybe_threshold", 70)))
@@ -649,6 +702,13 @@ def compute(cfg: dict, con: sqlite3.Connection, progress: Progress = _noop) -> l
         results.append(res)
         if i % 250 == 0:
             progress(f"Đối chiếu {i}/{len(holders)}", i / n)
+    try:                        # so thêm theo (tên bài, producer) – quy ước khác producer = khác bài
+        from library import refine_results
+        st = refine_results(cfg, con, results, local, progress)
+        if st:
+            progress("Theo tên bài + producer: " + ", ".join(f"{k} {v}" for k, v in sorted(st.items())), None)
+    except Exception as e:      # noqa: BLE001 – không để lỗi ở bước phụ chặn cả việc đối chiếu
+        progress(f"Bỏ qua bước so theo producer: {e}", None)
     order = {"new": 0, "maybe": 1, "have": 2}
     results.sort(key=lambda x: (order[x.match.status], x.artist.lower(), x.row["file_name"].lower()))
     c = {s: sum(1 for x in results if x.match.status == s) for s in order}
@@ -878,6 +938,8 @@ class Telegram:
             return 0
         scope = f" · {days} ngày gần đây" if days else ""
         progress(f"Quét {len(jobs)} kênh/topic{scope} …", 0)
+        scan_ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        meta_set(con, "last_scan_ts", scan_ts)       # bài lần đầu thấy ở lần quét này mang dấu thời gian này
         sem = asyncio.Semaphore(max(1, int(self.cfg.get("parallel_scans", 3))))
         done = 0
         total = 0
@@ -902,7 +964,7 @@ class Telegram:
                     info = audio_info(msg)
                     if info:
                         batch.append((chat_id, msg.id, ent.title, tid, title, info["file_name"], info["performer"],
-                                      info["title"], info["size"], info["duration"], msg.date.isoformat()))
+                                      info["title"], info["size"], info["duration"], msg.date.isoformat(), scan_ts))
 
                 # 1) phần mới hơn lần trước (mới -> cũ). wait_time=0: bỏ khoảng ngủ 1s/100 tin mặc định
                 hit_cutoff = False
@@ -936,7 +998,7 @@ class Telegram:
                 before = con.total_changes
                 con.executemany(
                     "INSERT OR IGNORE INTO tracks(chat_id,msg_id,chat_title,topic_id,source,file_name,"
-                    "performer,title,size,duration,date) VALUES(?,?,?,?,?,?,?,?,?,?,?)", batch)
+                    "performer,title,size,duration,date,seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", batch)
                 added = con.total_changes - before
                 if not stop():
                     con.execute("INSERT OR REPLACE INTO progress(chat_id, topic_id, last_msg_id, oldest_id, full, scanned_at)"

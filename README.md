@@ -45,6 +45,36 @@ Mỗi tên được tách thành **nghệ sĩ**, **tên bài chính**, **phần 
 - **Mới**: tên bài chính khác hẳn (kể cả khi cùng nghệ sĩ và cùng "Extended Mix").
 - Cùng bài ở nhiều group → 1 dòng (×N), chọn bản lossless/lớn nhất.
 
+## Dọn thư viện (đổi tên chuẩn + lọc file trùng)
+
+Trang **Dọn thư viện**, bấm *Phân tích thư viện*:
+
+- **Đổi tên chuẩn**: mọi file được đề xuất tên theo quy ước `Tên Bài (Producer Remix) [Phiên bản].mp3`.
+  Ca sĩ gốc chỉ ghi vào tag, file vẫn nằm ở thư mục cũ. Sửa thẳng ô *Tên bài / Producer / Bản*, tên mới tự cập nhật;
+  hoặc gõ thẳng vào ô *Tên mới*. Bỏ thứ rác (tone/BPM, `Full`, tên người up, `(1)`…), khôi phục dấu tiếng Việt
+  bằng tên bài có dấu ở file khác. Thư mục con (`TH`, `Future`, `Win`…) được dùng làm gợi ý producer.
+- **Từ điển producer**: tự gom các cách viết (`TH` = `T.H` = `Thai Hoang` = `Thái Hoàng`). Sửa / gộp rồi Lưu.
+- **AI (tuỳ chọn)**: thêm key Google AI Studio miễn phí ở Cài đặt (nhiều key được xoay vòng khi hết quota;
+  có thể trỏ tới file `.env` của dự án khác có `GEMINI_API_KEY` / `GEMINI_API_KEYS`), bấm *Nhờ AI*:
+  Gemini tách các tên khó và thêm dấu. Chỉ gửi tên file; kết quả được lưu lại, không gọi lại.
+
+### Bài Telegram: mới hay đã có?
+
+Mỗi tên (trên Telegram và trong máy) được tách thành **tên bài + producer + bản**:
+cùng tên bài, cùng producer → *Đã có* (khác bản V2/Fix/Final → *Cần xem lại*); cùng tên bài nhưng **khác producer**
+→ *Mới* (ghi chú “trong máy có bản …”). File đã đổi tên / bản trùng đã chuyển đi vẫn được nhận ra theo tên cũ.
+Nút **AI đọc tên** (trang Bài mới) nhờ Gemini đọc các tên lộn xộn trong danh sách đang lọc; quét Telegram xong app
+tự làm việc này cho các bài vừa quét. Công tắc *Chỉ bài vừa quét* chỉ hiện bài lần đầu thấy ở lần quét gần nhất.
+- **File trùng**: so bằng **vân tay âm thanh** (không dựa vào tên). Nhóm theo: giống từng byte · cùng bản thu
+  (khác bitrate) · âm thanh trùng nhưng ghi khác producer (re-up) · gần giống (fix/cắt/kéo dài) · cùng tên & producer
+  nhưng âm thanh khác (V1/V2). Cùng bài nhưng khác producer **không** bị coi là trùng. Nghe từng bản bằng nút A/B
+  (phím `C` chuyển bản, giữ nguyên vị trí). Bản bỏ tick *Giữ* được **chuyển** (không xoá) sang `~/Music_trung_lap`.
+- **Hoàn tác** mọi lần đổi tên / chuyển file ở *Lịch sử / hoàn tác*.
+- **Mixxx**: nếu file có trong thư viện Mixxx, app cập nhật đường dẫn trong `~/.mixxx/mixxxdb.sqlite`
+  (sao lưu trước) để giữ cue/playlist. Cần tắt Mixxx khi đổi tên.
+
+Vân tay được cache trong `fingerprints.sqlite`; lần đầu ~6 phút cho 2.500 file, các lần sau chỉ tính file mới.
+
 ## Hiệu năng
 
 - So khớp dùng chỉ mục từ khoá: ~0,2 ms/bài (5.000 bài với thư viện 20.000 file < 2 giây).

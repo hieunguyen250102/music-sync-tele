@@ -7,3 +7,5 @@ new_tracks.csv
 __pycache__/
 .nicegui/
 state.sqlite-*
+fingerprints.sqlite
+fingerprints.sqlite-*
