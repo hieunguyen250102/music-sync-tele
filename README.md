@@ -16,12 +16,25 @@ Mở http://127.0.0.1:8777 (tự mở trình duyệt). Server chỉ nghe ở má
 
 | Trang | Dùng để |
 |---|---|
-| **Tổng quan** | Danh sách các bước cần làm khi dùng lần đầu, ô thống kê (bấm để lọc), các nghệ sĩ có nhiều bài mới, nút **Đồng bộ ngay** (quét + đối chiếu) |
-| **Bài mới** | Lọc theo Mới / Cần xem lại / Đã có, theo nghệ sĩ, tìm kiếm, chỉ hiện file lossless. Tải hoặc bỏ qua từng bài hay nhiều bài đã chọn |
+| **Tổng quan** | Danh sách các bước cần làm khi dùng lần đầu, ô thống kê (bấm để lọc), các nghệ sĩ có nhiều bài mới, nút **Quét Telegram…** (chọn phạm vi, quét + đối chiếu) và **Quét như lần trước** |
+| **Bài mới** | Lọc theo Mới / Cần xem lại / Đã có, theo nghệ sĩ, tìm kiếm, chỉ hiện file lossless. Tải hoặc bỏ qua từng bài hay nhiều bài đã chọn (hoặc *Chọn cả N bài đang lọc*). Khi lọc 1 nghệ sĩ có nút ☁ để chỉ quét nghệ sĩ đó |
 | **Nguồn & nghệ sĩ** | Chọn group cần theo dõi. **Gộp nghệ sĩ**: bấm *Tự gợi ý gộp* để app tự nhận ra `ARTBAT` / `🎧 ARTBAT (UA)` / `Artbat Music` là cùng một người |
 | **Cài đặt** | API và đăng nhập Telegram, chọn thư mục nhạc bằng hộp duyệt thư mục, độ nhạy so khớp, số luồng tải và quét |
 
 Bảng tiến trình nổi ở góc phải dưới, có nút *Dừng* và *Nhật ký*. Nút ở góc trên bên phải đổi giữa giao diện sáng, tối và theo hệ thống.
+
+## Quét theo phạm vi: chọn DJ/producer và khoảng thời gian
+
+Bấm **Quét Telegram…** để mở hộp thoại chọn phạm vi. Danh sách topic lấy từ cache nên mở ngay; nút ⟳ để lấy lại từ Telegram.
+
+- Chọn **theo nghệ sĩ** (gộp mọi topic của họ ở nhiều group) hoặc **theo từng channel/topic**; có ô tìm kiếm,
+  *Chọn mục chưa quét* và trạng thái quét của từng mục.
+- **Lấy bài đăng trong** 7/30/90/365 ngày hoặc toàn bộ lịch sử. Lần sau chọn khoảng dài hơn thì chỉ quét bổ sung
+  phần còn thiếu; phần mới kể từ lần quét trước luôn lấy đủ.
+- Phạm vi được nhớ lại: nút **Quét như lần trước** ở trang Tổng quan. Ở trang *Bài mới*, khi lọc 1 nghệ sĩ có nút ☁
+  để chỉ quét nghệ sĩ đó. Khi đang quét có thể bấm *Dừng*.
+- Dòng lệnh: `music_sync.py scan` quét theo phạm vi lần trước; `scan -a ARTBAT -a Argy` chỉ quét các nghệ sĩ này;
+  `--days 30` giới hạn thời gian; `--all` quét tất cả, bỏ qua phạm vi đã lưu.
 
 ## Nghe thử trước khi tải
 
@@ -79,8 +92,11 @@ Vân tay được cache trong `fingerprints.sqlite`; lần đầu ~6 phút cho 2
 
 - So khớp dùng chỉ mục từ khoá: ~0,2 ms/bài (5.000 bài với thư viện 20.000 file < 2 giây).
 - Thư viện offline được cache (sqlite + bộ nhớ); chỉ đọc lại tag của file mới/đổi, đọc nhiều luồng.
-- Quét Telegram: nhiều topic song song, bỏ khoảng chờ 1s/100 tin mặc định của Telethon, chỉ đọc tin mới.
-- Tải: nhiều bài song song, mã hoá bằng `cryptg` (C) thay vì Python thuần.
+- Quét Telegram: chỉ hỏi Telegram các tin có file (bộ lọc Nhạc + Tệp phía server) thay vì đọc từng tin chat;
+  topic nào không có tin mới (so với lần trước) thì bỏ qua luôn, không tốn request; mở các group song song.
+- Tải: nhiều bài song song, mỗi bài tải 4 đoạn 512 KB cùng lúc (Telethon mặc định tải tuần tự 128 KB/lần),
+  mã hoá bằng `cryptg` (C) thay vì Python thuần.
+- Bảng *Bài mới* phân trang phía server: bấm phát/tải chỉ gửi lại trang đang xem thay vì toàn bộ danh sách.
 
 ## Dòng lệnh (tuỳ chọn, sau khi đã đăng nhập bằng GUI)
 

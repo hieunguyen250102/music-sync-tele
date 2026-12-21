@@ -47,10 +47,12 @@ def tg() -> core.Telegram:
     return S.tg
 
 
-def progress(msg: str, frac: float | None = None) -> None:
+def progress(msg: str, frac: float | None = None, quiet: bool = False) -> None:
     S.msg = msg
     if frac is not None:
         S.frac = frac
+    if quiet:                  # chỉ là trạng thái (tiến độ tải…), không ghi nhật ký
+        return
     now = time.time()
     # dòng tiến độ dày đặc (vd "Đối chiếu 250/57411") chỉ ghi vào nhật ký mỗi 2 giây; thông báo khác ghi đủ
     if frac is not None and 0 < frac < 1 and now - getattr(S, "_last_frac_log", 0) < 2:
@@ -471,26 +473,16 @@ async def index():
     DAY_OPTIONS = {7: "7 ngày", 30: "30 ngày", 90: "90 ngày", 365: "1 năm", 0: "Toàn bộ lịch sử"}
 
     def saved_scope() -> dict:
-        try:
-            return json.loads(core.meta_get(S.con, "scan_scope", "{}") or "{}")
-        except ValueError:
-            return {}
+        return core.saved_scope(S.con)
 
     async def get_topics(refresh: bool = False) -> list[dict]:
-        cached = None
+        """Danh sách topic: lấy từ cache (bảng topics), chỉ hỏi Telegram khi chưa có / đổi group / bấm làm mới."""
         if not refresh:
-            try:
-                cached = json.loads(core.meta_get(S.con, "topics_cache", "null") or "null")
-            except ValueError:
-                cached = None
-            groups = {str(g) for g in S.cfg.get("groups") or []}
-            if cached is not None and {str(t["group_id"]) for t in cached} != groups:
-                cached = None                       # đã đổi danh sách group -> lấy lại
-        if cached:
-            return cached
-        rows = await tg().group_topics(progress)
-        core.meta_set(S.con, "topics_cache", json.dumps(rows, ensure_ascii=False))
-        return rows
+            cached = core.cached_topics(S.cfg, S.con)
+            if cached and len({t["group_id"] for t in cached}) == len(S.cfg.get("groups") or []):
+                return cached
+        await tg().group_topics(progress, S.con)
+        return core.cached_topics(S.cfg, S.con)
 
     def scan_targets(topics: list[dict]) -> list[dict]:
         amap = core.alias_map(S.cfg)
@@ -510,7 +502,7 @@ async def index():
         what = "tất cả topic" if not keys else f"{len(sc.get('artists') or [])} nghệ sĩ · {len(keys)} topic"
         return f"{what} · {DAY_OPTIONS.get(sc.get('days', 0), 'toàn bộ')}"
 
-    async def do_scan(only: set[str] | None = None, days: int | None = None):
+    async def do_scan(only: set[str] | None = None, days: int | None = None, label: str = "Quét Telegram"):
         async def job():
             await need_login()
             if not S.cfg.get("groups"):
@@ -518,7 +510,7 @@ async def index():
                 raise RuntimeError("Chưa chọn group nào để quét (tab Nguồn & nghệ sĩ).")
             S.cancel = asyncio.Event()
             await tg().scan(S.con, progress, only=only, days=days or None, cancel=S.cancel)
-        await guard("Quét Telegram", job)
+        await guard(label, job)
         await do_compare()
         fresh = [r for r in S.results if r.fresh and r.match.status != "have"]
         if fresh and S.cfg.get("ai_after_scan", True) and library.gemini_keys(S.cfg):
@@ -555,7 +547,7 @@ async def index():
         if not keys:
             await open_scan_dialog([artist])
             return
-        await do_scan(keys, saved_scope().get("days", 90) or None)
+        await do_scan(keys, saved_scope().get("days", 90) or None, f"Quét Telegram · {artist}")
 
     async def open_scan_dialog(preset_artists: list[str] | None = None):
         if S.busy:
@@ -964,6 +956,7 @@ async def index():
                         {"name": "date", "label": "Ngày đăng", "field": "date", "sortable": True},
                         {"name": "actions", "label": "", "field": "id"},
                     ]
+                    # Phân trang phía server: chỉ gửi trang đang xem (gửi cả nghìn dòng mỗi lần bấm phát/tải rất chậm)
                     table = ui.table(rows=[], columns=columns, row_key="id", selection="multiple",
                                      pagination=50).classes("w-full q-mt-sm").props(TABLE_PROPS)
                     pager = T.Pager(table, view=lambda d: {**d, "playing": d["id"] == player["id"]})
@@ -1055,7 +1048,11 @@ async def index():
                 rows.append(d)
             pager.set(rows, reset_page=reset_page)
             view["ids"] = [d["id"] for d in rows]
+            if table.selected:                    # bỏ chọn bài không còn trong danh sách đang lọc
+                keep = set(view["ids"])
+                table.selected = [r for r in table.selected if r["id"] in keep]
             on_select()
+            scan_art_btn.set_visibility(bool(art and art != "(Tất cả nghệ sĩ)"))
             c = stats()
             f_status.set_options({"new": f"Mới · {T.fmt_int(c['new'])}", "maybe": f"Cần xem lại · {T.fmt_int(c['maybe'])}",
                                   "have": f"Đã có · {T.fmt_int(c['have'])}", "all": "Tất cả"}, value=st)
@@ -1072,7 +1069,6 @@ async def index():
 
         for el in (f_status, f_artist, f_search, f_lossless, f_fresh):
             el.on_value_change(lambda _: render_table(reset_page=True))
-        f_artist.on_value_change(lambda e: scan_art_btn.set_visibility(bool(e.value) and e.value != "(Tất cả nghệ sĩ)"))
 
         # ============================================================ DỌN THƯ VIỆN
         with ui.tab_panel("library").classes("q-pa-none"):
@@ -1210,8 +1206,7 @@ async def index():
         async def load_topics():
             async def job():
                 await need_login()
-                rows = await tg().group_topics(progress)
-                core.meta_set(S.con, "topics_cache", json.dumps(rows, ensure_ascii=False))
+                rows = await tg().group_topics(progress, S.con)
                 amap = core.alias_map(S.cfg)
                 sug = core.suggest_artists([r["topic"] for r in rows])
                 # cụm nào đã có topic được đặt tên trước đó -> dùng tên đó cho cả cụm

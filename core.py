@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import os
 import re
@@ -18,9 +19,10 @@ import yaml
 from rapidfuzz import fuzz
 
 ROOT = Path(__file__).resolve().parent
-CONFIG_PATH = ROOT / "config.yaml"
-DB_PATH = ROOT / "state.sqlite"
-SESSION_PATH = ROOT / "music_sync"
+DATA = Path(os.environ.get("MUSIC_SYNC_DATA") or ROOT)   # nơi lưu config/DB/phiên (mặc định: cạnh app)
+CONFIG_PATH = DATA / "config.yaml"
+DB_PATH = DATA / "state.sqlite"
+SESSION_PATH = DATA / "music_sync"
 AUDIO_EXTS = {".mp3", ".flac", ".wav", ".aiff", ".aif", ".m4a", ".aac", ".ogg", ".opus", ".alac", ".wma"}
 LOSSLESS_EXTS = {".flac", ".wav", ".aiff", ".aif", ".alac"}
 MIME = {".mp3": "audio/mpeg", ".flac": "audio/flac", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac",
@@ -28,6 +30,7 @@ MIME = {".mp3": "audio/mpeg", ".flac": "audio/flac", ".wav": "audio/wav", ".m4a"
         ".wma": "audio/x-ms-wma"}
 BROWSER_UNPLAYABLE = {".aiff", ".aif", ".wma", ".alac"}
 PREVIEW_CHUNK = 512 * 1024      # = kích thước request tối đa của Telegram
+DL_STREAMS = 4                  # số đoạn tải song song cho mỗi file
 GENERAL_TOPIC_ID = 1
 
 DEFAULT_CONFIG = {
@@ -54,10 +57,11 @@ DEFAULT_CONFIG = {
     "ai_after_scan": True,           # quét Telegram xong tự nhờ AI đọc tên các bài vừa quét
 }
 
-Progress = Callable[[str, float | None], None]  # (message, fraction 0..1 | None)
+# (message, fraction 0..1 | None, quiet=True: chỉ cập nhật trạng thái, không ghi nhật ký)
+Progress = Callable[..., None]
 
 
-def _noop(msg: str, frac: float | None = None) -> None:
+def _noop(msg: str, frac: float | None = None, quiet: bool = False) -> None:
     pass
 
 
@@ -112,6 +116,13 @@ def resolve_artist(amap: dict[str, str], source_title: str) -> str:
 
 def is_skipped(cfg: dict, title: str) -> bool:
     return norm_name(title) in {norm_name(s) for s in cfg.get("skip_topics") or []}
+
+
+def group_ids(cfg: dict) -> set[int] | None:
+    """Id các group đang theo dõi; None nếu config cũ còn dùng username (không lọc được theo id)."""
+    gs = [str(g) for g in cfg.get("groups") or []]
+    ids = {int(g) for g in gs if g.lstrip("-").isdigit()}
+    return ids if len(ids) == len(gs) else None
 
 
 _TOPIC_NOISE = {"official", "music", "musics", "tracks", "track", "channel", "dj", "producer", "fan", "fans",
@@ -300,6 +311,9 @@ def db() -> sqlite3.Connection:
             path TEXT PRIMARY KEY, mtime REAL, size INTEGER,
             artist TEXT, title TEXT, duration INTEGER);
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS topics(
+            chat_id INTEGER, topic_id INTEGER, chat_title TEXT, title TEXT, top_msg INTEGER DEFAULT 0,
+            PRIMARY KEY(chat_id, topic_id));
         """
     )
     if "seen_at" not in {r["name"] for r in con.execute("PRAGMA table_info(tracks)")}:
@@ -323,6 +337,33 @@ def scan_status(con: sqlite3.Connection) -> dict[str, dict]:
     for r in con.execute("SELECT chat_id, topic_id, COUNT(*) n FROM tracks GROUP BY chat_id, topic_id"):
         out.setdefault(topic_key(r["chat_id"], r["topic_id"]), {"scanned_at": None, "full": False, "tracks": 0})["tracks"] = r["n"]
     return out
+
+
+def saved_scope(con: sqlite3.Connection) -> dict:
+    """Phạm vi quét lần trước (GUI lưu): {'keys': [...] (rỗng = tất cả), 'artists': [...], 'days': N}."""
+    try:
+        return json.loads(meta_get(con, "scan_scope", "{}") or "{}")
+    except ValueError:
+        return {}
+
+
+def remember_topics(con: sqlite3.Connection, chat_id: int, chat_title: str, srcs: list[tuple[int, str, int]]) -> None:
+    """Lưu danh sách topic của 1 group (để chọn phạm vi quét mà không cần hỏi lại Telegram)."""
+    con.execute("DELETE FROM topics WHERE chat_id=? AND topic_id NOT IN (%s)" % ",".join("?" * len(srcs)),
+                (chat_id, *(t for t, _, _ in srcs)))
+    con.executemany(
+        "INSERT INTO topics(chat_id, topic_id, chat_title, title, top_msg) VALUES(?,?,?,?,?) "
+        "ON CONFLICT(chat_id, topic_id) DO UPDATE SET chat_title=excluded.chat_title, title=excluded.title, "
+        "top_msg=excluded.top_msg", [(chat_id, t, chat_title, title, top) for t, title, top in srcs])
+    con.commit()
+
+
+def cached_topics(cfg: dict, con: sqlite3.Connection) -> list[dict]:
+    """Topic đã lưu của các group đang theo dõi, cùng dạng với Telegram.group_topics (không cần mạng)."""
+    ids = group_ids(cfg)
+    return [{"group_id": r["chat_id"], "group": r["chat_title"], "topic_id": r["topic_id"], "topic": r["title"]}
+            for r in con.execute("SELECT * FROM topics ORDER BY chat_title, title")
+            if ids is None or r["chat_id"] in ids]
 
 
 def meta_get(con: sqlite3.Connection, k: str, default: str | None = None) -> str | None:
@@ -498,7 +539,7 @@ class Matcher:
             w = (2.0 if t in core_toks else 1.0) / len(post)
             for i in post:
                 weights[i] += w
-        best = sorted(weights, key=weights.__getitem__, reverse=True)[: self.MAX_CANDIDATES]
+        best = heapq.nlargest(self.MAX_CANDIDATES, weights, key=weights.__getitem__)
         return list(dict.fromkeys([*exact_hits, *best])), exact_hits
 
     def _judge(self, tk: TrackKey, lt: LocalTrack, exact: bool) -> Match | None:
@@ -586,6 +627,7 @@ class Result:
     copies: int = 1               # số nguồn (group/topic) có cùng bài
     fresh: bool = False           # tìm thấy ở lần quét Telegram gần nhất
     ident: object = None          # library.Parsed: tên bài / producer / bản tách từ tên file
+    members: list[tuple[int, int]] = field(default_factory=list)  # (chat_id, msg_id) của mọi bản trùng
     _dict: dict | None = None
 
     @property
@@ -659,6 +701,20 @@ def history_aliases(con: sqlite3.Connection, local: list[LocalTrack]) -> list[Lo
     return out
 
 
+_TG_KEY_CACHE: dict[tuple[int, int], tuple[str, TrackKey]] = {}
+
+
+def _tg_key(r: sqlite3.Row, artist: str) -> TrackKey:
+    """make_key cho 1 file Telegram, nhớ lại giữa các lần đối chiếu (chỉ tính lại khi đổi tên nghệ sĩ)."""
+    k = (r["chat_id"], r["msg_id"])
+    hit = _TG_KEY_CACHE.get(k)
+    if hit is not None and hit[0] == artist:
+        return hit[1]
+    key = make_key(r["file_name"], r["performer"], r["title"], r["duration"] or 0, artist)
+    _TG_KEY_CACHE[k] = (artist, key)
+    return key
+
+
 def compute(cfg: dict, con: sqlite3.Connection, progress: Progress = _noop) -> list[Result]:
     t0 = time.time()
     local = refresh_local(cfg, con, progress)
@@ -672,18 +728,21 @@ def compute(cfg: dict, con: sqlite3.Connection, progress: Progress = _noop) -> l
     # Gộp bài trùng giữa các group/kênh, giữ bản chất lượng tốt nhất.
     holder_of: dict[str, list] = {}
     holders: list[list] = []
+    artist_of: dict[str, str | None] = {}         # tên topic -> nghệ sĩ (None = topic bị bỏ qua)
     for r in rows:
         src = r["source"] or ""
-        if norm_name(src) in skip:
+        if src not in artist_of:
+            artist_of[src] = None if norm_name(src) in skip else resolve_artist(amap, src)
+        artist = artist_of[src]
+        if artist is None:
             continue
-        artist = resolve_artist(amap, src)
-        res = Result(r, artist, make_key(r["file_name"], r["performer"], r["title"], r["duration"] or 0, artist))
+        res = Result(r, artist, _tg_key(r, artist))
         res.fresh = bool(last_scan_ts) and r["seen_at"] == last_scan_ts
         if not res.key.strings:
             continue
         h = holder_of.get(res.key.main)
         if h is None:
-            h = [res, 0]
+            h = [res, []]
             holders.append(h)
             holder_of[res.key.main] = h
         elif res.quality > h[0].quality:
@@ -691,13 +750,13 @@ def compute(cfg: dict, con: sqlite3.Connection, progress: Progress = _noop) -> l
             h[0] = res
         else:
             h[0].fresh = h[0].fresh and res.fresh
-        h[1] += 1
+        h[1].append((r["chat_id"], r["msg_id"]))
 
     matcher = Matcher(local, int(cfg.get("have_threshold", 90)), int(cfg.get("maybe_threshold", 70)))
     results = []
     n = max(len(holders), 1)
-    for i, (res, copies) in enumerate(holders):
-        res.copies = copies
+    for i, (res, members) in enumerate(holders):
+        res.copies, res.members = len(members), members
         res.match = matcher.match(res.key)
         results.append(res)
         if i % 250 == 0:
@@ -719,10 +778,7 @@ def compute(cfg: dict, con: sqlite3.Connection, progress: Progress = _noop) -> l
 
 def ignore_results(con: sqlite3.Connection, chosen: list[Result]) -> None:
     """Bỏ qua các bài đã chọn, kể cả bản trùng ở group khác (để lần sau không hiện lại)."""
-    keys = {r.key.main for r in chosen}
-    rows = con.execute("SELECT chat_id, msg_id, file_name, performer, title FROM tracks WHERE status='new'").fetchall()
-    upd = [(r["chat_id"], r["msg_id"]) for r in rows
-           if make_key(r["file_name"], r["performer"], r["title"]).main in keys]
+    upd = [m for r in chosen for m in (r.members or [(r.row["chat_id"], r.row["msg_id"])])]
     con.executemany("UPDATE tracks SET status='ignored' WHERE chat_id=? AND msg_id=?", upd)
     con.commit()
 
@@ -874,19 +930,20 @@ class Telegram:
         self._entities[g] = ent
         return ent
 
-    async def sources(self, entity) -> list[tuple[int, str]]:
+    async def sources(self, entity) -> list[tuple[int, str, int]]:
+        """[(topic_id, tên, id tin mới nhất trong topic | 0 nếu không rõ)]."""
         from telethon.tl.functions.messages import GetForumTopicsRequest
 
         c = await self.connect()
         if not getattr(entity, "forum", False):
-            return [(0, entity.title)]
+            return [(0, entity.title, 0)]
         topics, offset_date, offset_id, offset_topic = [], None, 0, 0
         while True:
             res = await c(GetForumTopicsRequest(entity, offset_date, offset_id, offset_topic, limit=100))
             batch = [t for t in res.topics if hasattr(t, "title")]
             if not batch:
                 break
-            topics.extend((t.id, t.title) for t in batch)
+            topics.extend((t.id, t.title, t.top_message or 0) for t in batch)
             if len(topics) >= res.count:
                 break
             last = batch[-1]
@@ -894,50 +951,130 @@ class Telegram:
             offset_date = next((m.date for m in res.messages if m.id == last.top_message), None)
         return topics
 
-    async def group_topics(self, progress: Progress = _noop) -> list[dict]:
+    async def _load_groups(self, con: sqlite3.Connection | None, progress: Progress) -> list[tuple]:
+        """Mở song song mọi group đang theo dõi -> [(entity, chat_id, [(topic_id, tên, top_msg)])]."""
+        from telethon.utils import get_peer_id
+
         async def one(g):
             try:
                 ent = await self._entity(g)
+                return ent, get_peer_id(ent), await self.sources(ent)
             except Exception as e:  # noqa: BLE001
                 progress(f"Không mở được group {g!r}: {e}", None)
-                return []
-            return [{"group_id": g, "group": ent.title, "topic_id": tid, "topic": title}
-                    for tid, title in await self.sources(ent)]
+                return None
 
-        parts = await asyncio.gather(*(one(g) for g in self.cfg.get("groups") or []))
-        return [x for p in parts for x in p]
+        out = [x for x in await asyncio.gather(*(one(g) for g in self.cfg.get("groups") or [])) if x]
+        if con is not None:
+            for ent, chat_id, srcs in out:
+                remember_topics(con, chat_id, ent.title, srcs)
+        return out
+
+    async def group_topics(self, progress: Progress = _noop, con: sqlite3.Connection | None = None) -> list[dict]:
+        return [{"group_id": chat_id, "group": ent.title, "topic_id": tid, "topic": title}
+                for ent, chat_id, srcs in await self._load_groups(con, progress) for tid, title, _ in srcs]
+
+    async def _fetch_audio(self, ent, tid: int, min_id: int = 0, offset_id: int = 0, min_date=None,
+                           stop: Callable[[], bool] = lambda: False) -> tuple[list, bool]:
+        """Tin nhắn có file trong 1 kênh/topic, từ mới -> cũ: id > min_id và < offset_id (0 = từ tin mới nhất),
+        dừng khi gặp tin cũ hơn min_date.
+
+        Trả (tin nhắn, complete): complete=False nếu bị min_date hoặc stop() cắt ngang (chưa đọc hết phạm vi).
+        Dùng bộ lọc phía server (Nhạc + Tệp) nên chỉ tải về tin có file, thay vì đọc từng tin chat
+        như iter_messages(reply_to=…) (Telethon bỏ qua bộ lọc khi đọc theo topic).
+        """
+        from telethon import types
+        from telethon.errors import RPCError
+        from telethon.tl.functions.messages import SearchRequest
+        from telethon.utils import get_peer_id
+
+        c = self.client
+        peer = await c.get_input_entity(ent)
+        out: list = []
+        complete = True
+        try:
+            for flt in (types.InputMessagesFilterMusic(), types.InputMessagesFilterDocument()):
+                off, got = offset_id, 0
+                while not stop():
+                    r = await c(SearchRequest(peer, "", flt, None, None, off, 0, 100, 0, min_id, 0,
+                                              top_msg_id=tid or None))
+                    if not r.messages:
+                        break
+                    entities = {get_peer_id(x): x for x in (*r.users, *r.chats)}
+                    cut = False
+                    for m in r.messages:
+                        if not isinstance(m, types.Message) or m.id <= min_id:
+                            continue
+                        if min_date and m.date < min_date:
+                            cut = True
+                            break
+                        m._finish_init(c, entities, peer)
+                        out.append(m)
+                    if cut:
+                        complete = False
+                        break
+                    got += len(r.messages)
+                    off = min(m.id for m in r.messages)
+                    if isinstance(r, types.messages.Messages) or got >= getattr(r, "count", 0) or off <= min_id + 1:
+                        break
+                else:
+                    complete = False            # bị dừng
+            return out, complete
+        except RPCError:
+            # dự phòng: đọc tuần tự như cũ (wait_time=0: bỏ khoảng ngủ 1s/100 tin mặc định của Telethon)
+            kwargs = {"reply_to": tid} if tid else {}
+            out, complete = [], True
+            async for m in c.iter_messages(ent, min_id=min_id, offset_id=offset_id, wait_time=0, **kwargs):
+                if stop() or (min_date and m.date < min_date):
+                    complete = False
+                    break
+                out.append(m)
+            return out, complete
 
     async def scan(self, con: sqlite3.Connection, progress: Progress = _noop, only: set[str] | None = None,
-                   days: int | None = None, cancel: asyncio.Event | None = None) -> int:
+                   days: int | None = None, cancel: asyncio.Event | None = None,
+                   artists: Iterable[str] | None = None) -> int:
         """Quét song song nhiều topic.
 
-        only: chỉ quét các topic có key "group_id:topic_id" trong tập này (None = tất cả).
+        only: chỉ quét các topic có key "chat_id:topic_id" (topic_key) trong tập này (None = tất cả).
+        artists: chỉ quét các topic thuộc những nghệ sĩ này (tên sau khi gộp); None = tất cả.
         days: chỉ lấy bài đăng trong N ngày gần đây. Phần cũ hơn chưa quét được ghi nhớ (full=0)
               để lần sau chọn khoảng dài hơn thì quét bổ sung, không quét lại từ đầu.
+        Topic đã quét đủ mà không có tin mới (theo top_message) thì bỏ qua, không hỏi Telegram.
         """
         from datetime import datetime, timedelta, timezone
 
-        from telethon.utils import get_peer_id
-
         cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days else None
-        jobs = []
-        for g in self.cfg.get("groups") or []:
-            try:
-                ent = await self._entity(g)
-            except Exception as e:  # noqa: BLE001
-                progress(f"Không mở được group {g!r}: {e}", None)
-                continue
-            for tid, title in await self.sources(ent):
-                if is_skipped(self.cfg, title) or (tid == GENERAL_TOPIC_ID and getattr(ent, "forum", False)):
+        want = {norm_name(a) for a in artists} if artists else None
+        amap = alias_map(self.cfg)
+        skip = {norm_name(s) for s in self.cfg.get("skip_topics") or []}
+        prev = {(r["chat_id"], r["topic_id"]): r for r in con.execute("SELECT * FROM progress")}
+        progress("Đang lấy danh sách topic …", None)
+        jobs, unchanged = [], []
+        for ent, chat_id, srcs in await self._load_groups(con, progress):
+            forum = bool(getattr(ent, "forum", False))
+            for tid, title, top in srcs:
+                if norm_name(title) in skip or (tid == GENERAL_TOPIC_ID and forum):
                     continue
-                if only is not None and topic_key(g, tid) not in only:
+                if only is not None and topic_key(chat_id, tid) not in only:
                     continue
-                jobs.append((ent, get_peer_id(ent), tid, title))
-        if not jobs:
+                if want is not None and norm_name(resolve_artist(amap, title)) not in want:
+                    continue
+                row = prev.get((chat_id, tid))
+                if row and row["full"] and top and top <= (row["last_msg_id"] or 0):
+                    unchanged.append((chat_id, tid))          # đã quét đủ, không có tin mới -> khỏi hỏi Telegram
+                    continue
+                jobs.append((ent, chat_id, tid, title, top, row))
+        if not jobs and not unchanged:
+            if want is not None:
+                raise RuntimeError("Không tìm thấy topic nào của nghệ sĩ đã chọn (thử “Tải topic” ở tab Nguồn & nghệ sĩ).")
             progress("Không có topic nào trong phạm vi đã chọn.", 1.0)
             return 0
+        now = time.strftime("%Y-%m-%d %H:%M")
+        con.executemany("UPDATE progress SET scanned_at=? WHERE chat_id=? AND topic_id=?", [(now, *k) for k in unchanged])
+        con.commit()
         scope = f" · {days} ngày gần đây" if days else ""
-        progress(f"Quét {len(jobs)} kênh/topic{scope} …", 0)
+        progress(f"Quét {len(jobs)} kênh/topic có tin mới{scope}"
+                 + (f" (bỏ qua {len(unchanged)} topic không đổi)" if unchanged else "") + " …", 0)
         scan_ts = time.strftime("%Y-%m-%d %H:%M:%S")
         meta_set(con, "last_scan_ts", scan_ts)       # bài lần đầu thấy ở lần quét này mang dấu thời gian này
         sem = asyncio.Semaphore(max(1, int(self.cfg.get("parallel_scans", 3))))
@@ -947,54 +1084,34 @@ class Telegram:
         def stop() -> bool:
             return cancel is not None and cancel.is_set()
 
-        async def one(ent, chat_id, tid, title):
+        async def one(ent, chat_id, tid, title, top, row):
             nonlocal done, total
             async with sem:
                 if stop():
                     return
-                row = con.execute("SELECT last_msg_id, oldest_id, full FROM progress WHERE chat_id=? AND topic_id=?",
-                                  (chat_id, tid)).fetchone()
-                last = row["last_msg_id"] if row else 0
+                last = (row["last_msg_id"] or 0) if row else 0
                 oldest = row["oldest_id"] if row else None
                 full = bool(row["full"]) if row else False
-                kwargs = {"reply_to": tid} if tid else {}
-                batch, max_id = [], last
-
-                def take(msg):
+                # 1) phần mới hơn lần trước. Topic đã quét: phần mới luôn lấy đủ (không để hở); lần đầu: giới hạn cutoff
+                msgs, complete = await self._fetch_audio(ent, tid, min_id=last, min_date=None if row else cutoff,
+                                                         stop=stop)
+                max_id = max([last, top, *(m.id for m in msgs)])
+                if not row:
+                    full = complete             # lần đầu và đã đọc tới tin đầu tiên
+                    oldest = min((m.id for m in msgs), default=None)
+                # 2) quét bổ sung phần cũ hơn nếu lần trước bị giới hạn thời gian
+                elif not full and not stop():
+                    old, full = await self._fetch_audio(ent, tid, offset_id=oldest or 0, min_date=cutoff, stop=stop)
+                    msgs += old
+                    oldest = min([m.id for m in old] + ([oldest] if oldest else []), default=None)
+                if stop() and not msgs:
+                    return
+                batch = []
+                for msg in msgs:
                     info = audio_info(msg)
                     if info:
                         batch.append((chat_id, msg.id, ent.title, tid, title, info["file_name"], info["performer"],
                                       info["title"], info["size"], info["duration"], msg.date.isoformat(), scan_ts))
-
-                # 1) phần mới hơn lần trước (mới -> cũ). wait_time=0: bỏ khoảng ngủ 1s/100 tin mặc định
-                hit_cutoff = False
-                async for msg in self.client.iter_messages(ent, min_id=last, wait_time=0, **kwargs):
-                    if stop():
-                        break
-                    if cutoff and not row and msg.date < cutoff:   # topic đã quét: phần mới luôn lấy đủ, không để hở
-                        hit_cutoff = True
-                        break
-                    max_id = max(max_id, msg.id)
-                    oldest = msg.id if oldest is None else min(oldest, msg.id)
-                    take(msg)
-                else:
-                    if not row and not stop():
-                        full = True             # lần đầu và đã đọc tới tin đầu tiên
-                if not row and hit_cutoff:
-                    full = False
-                # 2) quét bổ sung phần cũ hơn nếu lần trước bị giới hạn thời gian
-                if row and not full and oldest and not stop():
-                    async for msg in self.client.iter_messages(ent, offset_id=oldest, wait_time=0, **kwargs):
-                        if stop():
-                            break
-                        if cutoff and msg.date < cutoff:
-                            break
-                        oldest = min(oldest, msg.id)
-                        take(msg)
-                    else:
-                        full = not stop()
-                if stop() and not batch:
-                    return
                 before = con.total_changes
                 con.executemany(
                     "INSERT OR IGNORE INTO tracks(chat_id,msg_id,chat_title,topic_id,source,file_name,"
@@ -1008,10 +1125,10 @@ class Telegram:
                 done += 1
                 total += added
                 progress(f"{ent.title} / {title}: +{added} file" if added else f"{ent.title} / {title}: không có gì mới",
-                         done / len(jobs))
+                         done / len(jobs), quiet=not added)
 
         await asyncio.gather(*(one(*j) for j in jobs))
-        meta_set(con, "last_scan", time.strftime("%Y-%m-%d %H:%M"))
+        meta_set(con, "last_scan", now)
         progress(("Đã dừng quét: " if stop() else "Quét xong: ") + f"{total} file nhạc mới", 1.0)
         return total
 
@@ -1042,10 +1159,19 @@ class Telegram:
                     if m is not None:
                         msgs[(chat_id, m.id)] = m
 
-        def report():
-            frac = sum(got.values()) / total_bytes
+        t_start, last_report = time.monotonic(), 0.0
+
+        def report(force: bool = False):
+            nonlocal last_report
+            now = time.monotonic()
+            if not force and now - last_report < 0.5:      # tối đa 2 lần/giây, không ghi vào nhật ký
+                return
+            last_report = now
+            got_b = sum(got.values())
+            speed = got_b / max(now - t_start, 0.1) / 1e6
             names = ", ".join(list(active.values())[:2])
-            progress(f"Đang tải {len(active)} bài · xong {done}/{len(items)} · {names}", min(frac, 1.0))
+            progress(f"Đang tải {len(active)} bài · xong {done}/{len(items)} · {speed:.1f} MB/s · {names}",
+                     min(got_b / total_bytes, 1.0), quiet=True)
 
         sem = asyncio.Semaphore(n_par)
 
@@ -1079,8 +1205,16 @@ class Telegram:
                     report()
 
                 try:
-                    await c.download_media(msg, file=str(tmp), progress_callback=cb)
-                    tmp.rename(dest)
+                    try:
+                        await self._fetch_file(msg, tmp, cb)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:  # noqa: BLE001 – file_reference hết hạn, DC lạ… -> lấy lại tin, tải kiểu cũ
+                        progress(f"{it['file_name']}: tải nhanh lỗi ({e}), thử lại …", None)
+                        msg = await c.get_messages(await self._entity(it["chat_id"]), ids=it["msg_id"]) or msg
+                        got[it["id"]] = 0
+                        await c.download_media(msg, file=str(tmp), progress_callback=cb)
+                    tmp.replace(dest)
                     set_status(con, it["chat_id"], it["msg_id"], "downloaded", str(dest))
                     done += 1
                     on_item and on_item(it, "done")
@@ -1090,8 +1224,45 @@ class Telegram:
                     progress(f"{it['file_name']}: lỗi {e}", None)
                 finally:
                     active.pop(it["id"], None)
-                    report()
+                    report(force=True)
 
         await asyncio.gather(*(one(it) for it in items))
         progress(f"Đã tải {done}/{len(items)} bài vào {download_dir(self.cfg)}", 1.0)
         return done
+
+    async def _fetch_file(self, msg, dest: Path, cb: Callable[[int, int], None]) -> None:
+        """Tải 1 file bằng DL_STREAMS luồng, mỗi luồng lấy đoạn 512 KB kế tiếp và ghi đúng vị trí.
+
+        Telethon mặc định tải tuần tự từng đoạn 128 KB -> bị giới hạn bởi độ trễ mạng, chậm hơn nhiều.
+        """
+        size = int(msg.file.size or 0)
+        ch = PREVIEW_CHUNK
+        n = (size + ch - 1) // ch
+        if n <= 1:
+            await self.client.download_media(msg, file=str(dest), progress_callback=cb)
+            return
+        todo = iter(range(n))           # hàng đợi chung: luồng nào rảnh lấy đoạn kế tiếp
+        got = 0
+        with open(dest, "wb") as f:
+            async def worker():
+                nonlocal got
+                for idx in todo:
+                    want = min(ch, size - idx * ch)
+                    parts = [p async for p in self.client.iter_download(
+                        msg.media, offset=idx * ch, request_size=ch, limit=1, file_size=size)]
+                    data = b"".join(parts)
+                    if len(data) != want:
+                        raise IOError(f"đoạn {idx} thiếu dữ liệu ({len(data)}/{want} byte)")
+                    f.seek(idx * ch)
+                    f.write(data)
+                    got += want
+                    cb(got, size)
+
+            tasks = [asyncio.ensure_future(worker()) for _ in range(min(DL_STREAMS, n))]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise

@@ -26,7 +26,7 @@ from typing import Iterable
 
 import core
 
-FP_DB = core.ROOT / "fingerprints.sqlite"
+FP_DB = core.DATA / "fingerprints.sqlite"
 MIXXX_DB = Path.home() / ".mixxx" / "mixxxdb.sqlite"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
 SKIP_DIRS = {"_duplicates"}
