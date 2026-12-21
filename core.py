@@ -54,6 +54,7 @@ DEFAULT_CONFIG = {
     "gemini_api_keys": [],           # nhiều key -> xoay vòng khi hết quota
     "gemini_keys_file": "",          # đọc thêm GEMINI_API_KEY(S) từ file .env của dự án khác
     "gemini_model": "gemini-flash-latest",
+    "tiktok": {"channel": "giangleloi", "artist": "Future"},   # kênh TikTok đăng link tải nhạc
     "ai_after_scan": True,           # quét Telegram xong tự nhờ AI đọc tên các bài vừa quét
 }
 

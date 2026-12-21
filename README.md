@@ -19,6 +19,7 @@ Mở http://127.0.0.1:8777 (tự mở trình duyệt). Server chỉ nghe ở má
 | **Tổng quan** | Danh sách các bước cần làm khi dùng lần đầu, ô thống kê (bấm để lọc), các nghệ sĩ có nhiều bài mới, nút **Quét Telegram…** (chọn phạm vi, quét + đối chiếu) và **Quét như lần trước** |
 | **Bài mới** | Lọc theo Mới / Cần xem lại / Đã có, theo nghệ sĩ, tìm kiếm, chỉ hiện file lossless. Tải hoặc bỏ qua từng bài hay nhiều bài đã chọn (hoặc *Chọn cả N bài đang lọc*). Khi lọc 1 nghệ sĩ có nút ☁ để chỉ quét nghệ sĩ đó |
 | **Nguồn & nghệ sĩ** | Chọn group cần theo dõi. **Gộp nghệ sĩ**: bấm *Tự gợi ý gộp* để app tự nhận ra `ARTBAT` / `🎧 ARTBAT (UA)` / `Artbat Music` là cùng một người |
+| **TikTok** (nghệ sĩ Future) | Quét kênh TikTok của producer, lấy link tải trong mô tả video và báo bài nào trong máy còn thiếu |
 | **Cài đặt** | API và đăng nhập Telegram, chọn thư mục nhạc bằng hộp duyệt thư mục, độ nhạy so khớp, số luồng tải và quét |
 
 Bảng tiến trình nổi ở góc phải dưới, có nút *Dừng* và *Nhật ký*. Nút ở góc trên bên phải đổi giữa giao diện sáng, tối và theo hệ thống.
@@ -35,6 +36,23 @@ Bấm **Quét Telegram…** để mở hộp thoại chọn phạm vi. Danh sác
   để chỉ quét nghệ sĩ đó. Khi đang quét có thể bấm *Dừng*.
 - Dòng lệnh: `music_sync.py scan` quét theo phạm vi lần trước; `scan -a ARTBAT -a Argy` chỉ quét các nghệ sĩ này;
   `--days 30` giới hạn thời gian; `--all` quét tất cả, bỏ qua phạm vi đã lưu.
+
+## Theo dõi kênh TikTok (Future)
+
+Trang **TikTok**, bấm *Quét video mới*. App đọc mô tả các video công khai bằng `yt-dlp` (không cần đăng nhập TikTok),
+lấy link tải, tìm trang đích của link rút gọn rồi so tên bài với thư viện. Lần đầu đọc cả kênh (~3 phút), các lần sau
+dừng khi gặp lại phần đã biết.
+
+- **Thiếu / Cần nghe lại / Đã có**: cùng quy ước với trang *Bài mới*. *Cần nghe lại* gồm cả bài trùng tên nhưng khác người
+  làm chung (có / không có Nkim Sdie…) và bài có tên gần giống. Menu ⋮ để tự đánh dấu đã có / chưa có.
+- Cột **Trên Telegram**: nếu lần quét Telegram đã thấy bài đó thì nghe và tải thẳng từ đây.
+- **Tải** (từng bài) / **Tải hết bài thiếu**: với hypeddit, app chạy Chrome ẩn, tự bấm theo các bước của trang rồi lưu file thẳng
+  vào thư mục của nghệ sĩ trong thư viện (vd `~/Music/Music/Future`), khoảng 20 giây một bài. Không ghi đè file có sẵn, không giải
+  captcha. Máy phải cài Google Chrome.
+- **Mở & hứng**: với pumpyoursound (cần đăng nhập), bạn tải trong trình duyệt của mình; app canh thư mục Downloads 15 phút, thấy
+  đúng bài đó thì tự chuyển về thư mục của nghệ sĩ.
+- Đổi kênh: sửa `tiktok: {channel, artist}` trong `config.yaml`; thêm `folder` nếu muốn lưu vào thư mục khác. Nếu TikTok đổi giao diện làm quét lỗi:
+  `.venv/bin/pip install -U yt-dlp`.
 
 ## Nghe thử trước khi tải
 

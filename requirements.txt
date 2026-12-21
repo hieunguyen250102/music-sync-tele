@@ -6,3 +6,5 @@ nicegui>=3.0
 cryptg>=0.4
 numpy>=2.0
 av>=12
+yt-dlp>=2025.1
+playwright>=1.49

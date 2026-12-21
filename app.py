@@ -18,6 +18,7 @@ from nicegui import app, background_tasks, run, ui
 import core
 import library
 import library_ui
+import tiktok_ui
 import ui_theme as T
 
 # ============================================================================ state (1 người dùng, dùng chung)
@@ -38,6 +39,7 @@ S = SimpleNamespace(
     dl_queue=[], dl_running=False,
 )
 NAV = [("home", "Tổng quan", "space_dashboard"), ("tracks", "Bài mới", "library_music"),
+       ("tiktok", "TikTok", "smart_display"),
        ("library", "Dọn thư viện", "auto_fix_high"), ("sources", "Nguồn & nghệ sĩ", "hub"), ("settings", "Cài đặt", "tune")]
 
 
@@ -303,7 +305,7 @@ async def pick_folder(start: str | None) -> str | None:
 
 
 # ============================================================================ page
-@ui.page("/")
+@ui.page("/", response_timeout=60)      # lúc mới mở app, việc đối chiếu nền chiếm CPU nên dựng trang có thể >3s
 async def index():
     T.apply()
     dark = ui.dark_mode(app.storage.general.get("dark"))
@@ -339,8 +341,11 @@ async def index():
 
     nav_items: dict[str, ui.item] = {}
     nav_badges: dict[str, ui.label] = {}
-    with ui.left_drawer(value=None, bordered=False).classes("app-drawer q-pt-sm").props("width=240 breakpoint=900") as drawer:
-        for cap, keys in (("Đồng bộ Telegram", ("home", "tracks", "sources")), ("Thư viện", ("library",)),
+    # value=None thì NiceGUI phải hỏi trình duyệt trạng thái menu trong 1 giây, dễ quá giờ khi đang đối chiếu;
+    # để Quasar tự mở trên màn hình rộng (show-if-above) và tự báo lại.
+    with ui.left_drawer(value=False, bordered=False).classes("app-drawer q-pt-sm").props(
+            "width=240 breakpoint=900 show-if-above") as drawer:
+        for cap, keys in (("Đồng bộ Telegram", ("home", "tracks", "sources")), ("Nghệ sĩ Future", ("tiktok",)), ("Thư viện", ("library",)),
                           ("Hệ thống", ("settings",))):
             ui.label(cap).classes("nav-cap")
             for key, label, icon in (n for n in NAV if n[0] in keys):
@@ -350,7 +355,7 @@ async def index():
                     with ui.item_section().props("avatar").style("min-width:34px"):
                         ui.icon(icon)
                     ui.item_section(label)
-                    if key == "tracks":
+                    if key in ("tracks", "tiktok"):
                         with ui.item_section().props("side"):
                             nav_badges[key] = ui.label("").classes("nav-count")
                 nav_items[key] = it
@@ -1078,6 +1083,16 @@ async def index():
                     save_cfg=lambda: core.save_raw_config(S.cfg),
                     play_lib=lambda *a, **k: play_lib(*a, **k)))
 
+        # ============================================================ TIKTOK
+        with ui.tab_panel("tiktok").classes("q-pa-none"):
+            with ui.element("div").classes("page"):
+                def on_tiktok_count(n: int):
+                    nav_badges["tiktok"].text = T.fmt_int(n) if n else ""
+                    nav_badges["tiktok"].set_visibility(bool(n))
+                tiktok_ui.build(SimpleNamespace(
+                    S=S, guard=guard, progress=progress, do_download=do_download, on_count=on_tiktok_count,
+                    play=lambda i: play(i), play_lib=lambda *a, **k: play_lib(*a, **k)))
+
         # ============================================================ SOURCES
         with ui.tab_panel("sources").classes("q-pa-none"):
             with ui.element("div").classes("page"):
@@ -1799,6 +1814,7 @@ async def index():
 
     ui.timer(0.4, tick)
     go("home" if core.credentials_ok(S.cfg) else "settings")
+    await ui.context.client.connected()      # hiện trang trước, rồi mới kết nối Telegram
     await refresh_account()
     if not S.results and not S.busy:
         background_tasks.create(compare_bg(), name="compare_bg")   # tự đối chiếu khi mở app (nhanh nhờ cache)

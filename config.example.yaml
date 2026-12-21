@@ -10,4 +10,8 @@ read_tags: true
 groups: []            # id các group, chọn trong tab "Nguồn & nghệ sĩ"
 skip_topics:
   - General
+tiktok:               # kênh TikTok đăng link tải nhạc (trang Future / TikTok)
+  channel: giangleloi
+  artist: Future
+  # folder: ~/Music/Future    # nơi lưu bài tự tải; bỏ trống = thư mục trùng tên nghệ sĩ có sẵn trong thư viện
 artists: {}           # tên chuẩn: [các tên topic ở các group]
